@@ -1,0 +1,50 @@
+﻿name: PayLink CI
+
+on:
+  push:
+    branches: [ main, "feat/**", "fix/**", "docs/**" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-lint-test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: paylink
+          POSTGRES_USER: paylink
+          POSTGRES_PASSWORD: paylink
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Make Maven Wrapper executable
+        run: chmod +x mvnw
+
+      - name: Run Checkstyle Linter
+        run: ./mvnw checkstyle:check
+
+      - name: Build and Run JUnit Tests
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/paylink
+          SPRING_DATASOURCE_USERNAME: paylink
+          SPRING_DATASOURCE_PASSWORD: paylink
+        run: ./mvnw clean verify
