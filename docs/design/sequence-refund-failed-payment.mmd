@@ -1,0 +1,57 @@
+%%{init: {'sequence': {'actorMargin': 75, 'messageMargin': 40, 'noteMargin': 12}}}%%
+sequenceDiagram
+    autonumber
+    actor Customer
+    participant PP as Payment Processing
+    participant BI as Biller Integration
+    participant AquaCo
+    participant Biller
+    participant Rec as Reconciliation
+    participant AW as Accounts and Wallet
+    participant Notif as Notifications
+
+    Note over PP: Initial State = SentToBiller
+    Note over AW: 350.00 + 2.50 fee = 352.50 EGP in held balance
+
+    alt Biller refuses immediately (Hard Case 3)
+        AquaCo->>+BI: Refuse (error code)
+        BI->>-PP: Biller refused (paymentId, reason)
+        activate PP
+        Note over PP: State = SentToBiller -> Failed
+        deactivate PP
+    else No answer within 10s timeout (Unknown)
+        activate BI
+        BI->>+PP: Timeout (10s elapsed)
+        deactivate BI
+        Note over PP: State = SentToBiller -> Unknown<br/>(never auto-refunded)
+        Note over AW: 352.50 EGP stays in held balance
+        Note over PP: Unknown -> Completed on later confirmation<br/>no refund (see section 2.5)
+        deactivate PP
+
+        alt Biller later refuses (async callback or retry)
+            Biller->>+BI: Refuse (callback or retry)
+            BI->>-PP: Report refusal (paymentId, reason)
+            activate PP
+            Note over PP: State = Unknown -> Failed
+            deactivate PP
+        else Reconciliation finds no payment
+            activate Rec
+            Rec->>+PP: No payment in settlement file (paymentId)
+            deactivate Rec
+            Note over PP: State = Unknown -> Failed
+            deactivate PP
+        end
+    end
+
+    activate PP
+    Note over PP: Continues only when state = Failed
+    PP->>+AW: Release hold (paymentId, 352.50 EGP)
+    AW->>AW: Add ledger entry<br/>(-352.50 held, +352.50 available)
+    Note over AW: Held -352.50 EGP, available +352.50 EGP
+    AW-->>-PP: Hold released
+    Note over PP: State = Failed -> Refunded
+
+    PP->>+Notif: Notify failure & refund (customer, paymentId, 352.50 EGP, reason)
+    Notif->>Customer: Send SMS & push (failed - reason, 352.50 EGP refunded)
+    Notif-->>-PP: Notification queued
+    deactivate PP

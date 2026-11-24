@@ -1,0 +1,37 @@
+stateDiagram-v2
+    [*] --> Initiated : initiatePayment
+
+    Initiated --> FundsHeld : fraudAndLimitChecksPassAndFundsAvailable
+    Initiated --> Rejected : fraudLimitOrFundsCheckFails
+
+    FundsHeld --> SentToBiller : requestSentToBiller
+
+    SentToBiller --> Completed : billerConfirms
+    SentToBiller --> Failed : billerRefuses
+    SentToBiller --> Unknown : billerTimeout
+
+    Unknown --> Completed : billerLaterConfirms
+    Unknown --> Failed : billerRefusesOrReconciliationFindsNoPayment
+    Unknown --> Unknown : requeryInconclusive
+
+    Failed --> Refunded : holdReleasedToWallet
+
+    Completed --> [*]
+    Rejected --> [*]
+    Refunded --> [*]
+
+    note right of Unknown
+        Re-queried after 1, 5, 15 min.
+        Never refunded automatically.
+        Funds stay held.
+    end note
+
+    note right of Completed
+        Final. Post-completion refunds (FR-27)
+        are a separate Refund record, not a transition.
+    end note
+
+    note right of SentToBiller
+        NetCo (BATCH): stays here until
+        next morning's result file.
+    end note

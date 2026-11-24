@@ -1,0 +1,38 @@
+sequenceDiagram
+    title PayLink - Pay a Bill
+    actor C as Customer
+    participant P as PayLink
+    participant W as Wallet / Ledger
+    participant E as ElectroCo
+    participant N as Notifications
+
+    Note over C,W: Initial balance: 500.00 EGP available, 0.00 EGP held
+
+    C->>P: Request bill (meter number)
+    P->>E: Inquire bill (via adapter)
+    E-->>P: Bill amount: 350.00 EGP
+    P-->>C: Show bill + fee (2.50) = 352.50 EGP
+
+    C->>P: Confirm payment (idempotency key)
+    P->>P: Check idempotency, limits and fraud rules
+    P->>W: Hold 352.50 EGP
+
+    alt Insufficient balance
+        W-->>P: Hold rejected
+        P->>P: Initiated -> Rejected
+        P-->>C: Payment rejected: insufficient balance
+    else Sufficient balance
+        W->>W: Record hold in ledger
+        W-->>P: Hold placed (147.50 available, 352.50 held)
+        P->>P: Initiated -> FundsHeld
+        P->>E: Submit payment (unique reference)
+        P->>P: FundsHeld -> SentToBiller
+        E-->>P: Payment confirmed
+        P->>P: SentToBiller -> Completed
+        P->>W: Finalize hold as charge
+        W->>W: Record ledger entry
+        W-->>P: 147.50 available, 0.00 held
+        P->>P: Credit 2.50 EGP fee income and record audit
+        P->>N: Send SMS and push notification
+        N-->>C: Payment receipt
+    end

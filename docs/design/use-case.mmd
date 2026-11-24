@@ -1,0 +1,128 @@
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#ffffff', 'primaryTextColor': '#0f172a', 'primaryBorderColor': '#0f766e', 'lineColor': '#334155', 'secondaryColor': '#f8fafc', 'tertiaryColor': '#f1f5f9', 'fontFamily': 'Inter, Segoe UI, Arial, sans-serif', 'fontSize': '15px'}, 'flowchart': {'curve': 'basis', 'nodeSpacing': 38, 'rankSpacing': 90, 'padding': 20}}}%%
+flowchart LR
+    %% ================= PRIMARY ACTORS =================
+    Support["🎧 Support Employee"]
+    Admin["🛠️ Admin"]
+    Agent["🏪 Agent"]
+    Customer["👤 Customer"]
+
+    %% ================= SYSTEM BOUNDARY =================
+    subgraph PayLink["PayLink Bill-Payment & Wallet System"]
+        %% Support Use Cases
+        UC14(["Search Payment & View History [FR-20]"])
+        UC17(["Review Reconciliation Report [FR-26]"])
+        UC15(["Block / Unblock Account [FR-21]"])
+        UC16(["Approve Refund Request [FR-27]"])
+
+        %% Admin Use Cases
+        UC21(["View Daily Financial & Failure Reports [FR-28]"])
+        UC18(["Upgrade Customer to Verified [FR-2]"])
+        UC19(["Manage Billers & Services [FR-6]"])
+        UC20(["Configure Fees, Promotions & Limits [FR-24]"])
+
+        %% Audit Log
+        UC25(["Record Audit Log [FR-25]"])
+
+        %% Agent & Customer Account/Wallet Use Cases
+        UC03(["Top Up Wallet (Card / Agent Cash) [FR-4, FR-5]"])
+        UC07(["Pay Bill on Behalf of Customer [FR-17]"])
+        UC10(["Credit Agent Commission (40%) [FR-17]"])
+        UC01(["Register Account (Basic Level) [FR-1]"])
+        UC02(["View Wallet Balance & History [FR-3]"])
+        UC04(["Browse Billers & Input Fields [FR-7]"])
+        UC12(["Request Refund (Completed Payment) [FR-27]"])
+
+        %% Bill Inquiry & Payment Core
+        UC06(["Pay Bill [FR-9, FR-10, FR-11, FR-15]"])
+        UC26(["Hold / Release Funds [FR-5, FR-12]"])
+        UC08(["Run Fraud & Limit Checks [FR-18, FR-19]"])
+        UC11(["Send Notification (SMS / Push / Email) [FR-22, FR-23]"])
+        UC05(["Run Bill Inquiry [FR-8]"])
+        UC09(["Calculate Service Fee & Total [FR-16]"])
+        UC13(["Apply Promotion Fee Waiver [FR-16]"])
+
+        %% Scheduled & External-Triggered System Use Cases
+        UC22(["Run Nightly Reconciliation & Batch [FR-26]"])
+        UC23(["Re-Query Unknown Payments [FR-13]"])
+        UC24(["Process TopUpNet Callback [FR-14]"])
+    end
+
+    %% ================= SECONDARY / EXTERNAL ACTORS =================
+    CardGW["💳 Simulated Card Gateway"]
+    NotifyGW["📩 Notification Providers (SMS / Push / Email)"]
+    Scheduler["⏰ System Scheduler"]
+    Billers["🏢 External Billers (ElectroCo, AquaCo, TopUpNet, NetCo)"]
+
+    %% ================= PRIMARY ACTOR ASSOCIATIONS (Plain UML Solid Lines) =================
+    Support --- UC14
+    Support --- UC17
+    Support --- UC15
+    Support --- UC16
+
+    Admin --- UC21
+    Admin --- UC18
+    Admin --- UC19
+    Admin --- UC20
+
+    Agent --- UC03
+    Agent --- UC07
+
+    Customer --- UC03
+    Customer --- UC01
+    Customer --- UC02
+    Customer --- UC04
+    Customer --- UC12
+    Customer --- UC06
+    Customer --- UC05
+
+    %% ================= INCLUDE RELATIONSHIPS (Base -> Included) =================
+    UC07 -.->|"«include»"| UC10
+    UC07 -.->|"«include»"| UC06
+
+    UC06 -.->|"«include»"| UC26
+    UC06 -.->|"«include»"| UC08
+    UC06 -.->|"«include»"| UC11
+    UC06 -.->|"«include»"| UC09
+
+    UC05 -.->|"«include»"| UC09
+
+    %% Audit Log Inclusions (Money movements & Admin/Support actions - FR-25)
+    UC15 -.->|"«include»"| UC25
+    UC16 -.->|"«include»"| UC25
+    UC18 -.->|"«include»"| UC25
+    UC19 -.->|"«include»"| UC25
+    UC20 -.->|"«include»"| UC25
+    UC03 -.->|"«include»"| UC25
+    UC10 -.->|"«include»"| UC25
+    UC26 -.->|"«include»"| UC25
+
+    %% ================= EXTEND RELATIONSHIPS (Extension -> Base) =================
+    UC13 -.->|"«extend»"| UC09
+
+    %% ================= SECONDARY ACTOR ASSOCIATIONS =================
+    UC03 --- CardGW
+    UC11 --- NotifyGW
+    UC06 --- Billers
+    UC05 --- Billers
+    UC22 --- Scheduler
+    UC22 --- Billers
+    UC23 --- Scheduler
+    UC23 --- Billers
+    UC24 --- Billers
+
+    %% ================= STYLING =================
+    linkStyle default stroke:#334155,stroke-width:1.8px
+
+    classDef primaryActor fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A,font-weight:bold
+    classDef secondaryActor fill:#EDE9FE,stroke:#6D28D9,stroke-width:2px,color:#4C1D95,font-weight:bold
+    classDef coreUC fill:#FFFFFF,stroke:#0F766E,stroke-width:2px,color:#134E4A
+    classDef sysUC fill:#F1F5F9,stroke:#475569,stroke-width:1.8px,color:#0F172A
+    classDef extUC fill:#FEF3C7,stroke:#B45309,stroke-width:1.8px,stroke-dasharray:5 3,color:#78350F
+
+    class Customer,Agent,Support,Admin primaryActor
+    class CardGW,Billers,NotifyGW,Scheduler secondaryActor
+    class UC01,UC02,UC03,UC04,UC05,UC06,UC07,UC12,UC14,UC15,UC16,UC17,UC18,UC19,UC20,UC21,UC22,UC23,UC24 coreUC
+    class UC08,UC09,UC10,UC11,UC25,UC26 sysUC
+    class UC13 extUC
+
+    style PayLink fill:#F8FAFC,stroke:#0F172A,stroke-width:2.5px,color:#0F172A
