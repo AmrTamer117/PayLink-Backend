@@ -13,3 +13,5 @@ docker compose up --build
 ~~~bash
 curl http://localhost:8080/actuator/health
 ~~~
+
+Phase 1 DevOps pipeline verified.
