@@ -1,4 +1,3 @@
-
 erDiagram
 
     APP_USER {
@@ -7,8 +6,12 @@ erDiagram
         string full_name
         string phone_number UK
         string email
+        string password_hash
+        string national_id
+        string preferred_language
         string verification_level
         string status
+        boolean is_manually_blocked
         datetime blocked_until
         string shop_name
         string terminal_id UK
@@ -17,7 +20,8 @@ erDiagram
 
     WALLET {
         bigint id PK
-        bigint user_id FK,UK
+        bigint user_id FK
+        string wallet_type
         datetime created_at
     }
 
@@ -48,12 +52,45 @@ erDiagram
         string status
     }
 
+    PROMOTION {
+        bigint id PK
+        bigint biller_id FK
+        date start_date
+        date end_date
+        datetime created_at
+    }
+
+    BILL_INQUIRY {
+        bigint id PK
+        bigint customer_id FK
+        bigint biller_id FK
+        bigint service_id FK
+        json input_values
+        decimal bill_amount
+        decimal service_fee
+        decimal total_amount
+        datetime created_at
+        datetime expires_at
+    }
+
+    IDEMPOTENCY_RECORD {
+        bigint id PK
+        bigint customer_id FK
+        string idempotency_key
+        string payload_hash
+        bigint payment_id FK
+        datetime created_at
+        datetime expires_at
+    }
+
     PAYMENT {
         bigint id PK
         string reference UK
-        string idempotency_key UK
+        string idempotency_key
+        bigint inquiry_id FK
         bigint customer_id FK
         bigint agent_id FK
+        bigint biller_id FK
         bigint service_id FK
         json input_values
         decimal bill_amount
@@ -65,7 +102,17 @@ erDiagram
         int unknown_retry_count
         datetime next_retry_at
         datetime created_at
+        datetime completed_at
         datetime updated_at
+    }
+
+    PAYMENT_TRANSITION {
+        bigint id PK
+        bigint payment_id FK
+        string from_state
+        string to_state
+        string biller_response
+        datetime transitioned_at
     }
 
     LEDGER_ENTRY {
@@ -74,6 +121,7 @@ erDiagram
         bigint payment_id FK
         string entry_type
         string balance_type
+        string topup_method
         decimal amount
         string reason
         datetime created_at
@@ -82,6 +130,8 @@ erDiagram
     REFUND_REQUEST {
         bigint id PK
         bigint payment_id FK
+        bigint requested_by FK
+        bigint reviewed_by FK
         decimal refund_amount
         string status
         string request_reason
@@ -96,8 +146,10 @@ erDiagram
         bigint payment_id FK
         string channel
         string message_type
+        string message
         string status
         int retry_count
+        datetime next_retry_at
         datetime created_at
     }
 
@@ -121,6 +173,29 @@ erDiagram
         string file_name
         string status
         int record_count
+        datetime created_at
+    }
+
+    RECONCILIATION_REPORT {
+        bigint id PK
+        bigint settlement_file_id FK
+        date business_date
+        int matched_count
+        int mismatch_count
+        datetime created_at
+    }
+
+    RECONCILIATION_ITEM {
+        bigint id PK
+        bigint report_id FK
+        bigint payment_id FK
+        bigint reviewed_by FK
+        string payment_reference
+        string internal_status
+        string biller_status
+        string review_status
+        string review_note
+        datetime reviewed_at
     }
 
     CONFIGURATION {
@@ -131,19 +206,35 @@ erDiagram
         datetime updated_at
     }
 
-    APP_USER ||--o| WALLET : owns
+    APP_USER o|--o| WALLET : owns
+    APP_USER ||--o{ BILL_INQUIRY : requests
+    APP_USER ||--o{ IDEMPOTENCY_RECORD : scopes
     APP_USER ||--o{ PAYMENT : makes
     APP_USER o|--o{ PAYMENT : processes_as_agent
+    APP_USER ||--o{ REFUND_REQUEST : requests
+    APP_USER o|--o{ REFUND_REQUEST : reviews
     APP_USER ||--o{ NOTIFICATION : receives
     APP_USER o|--o{ AUDIT_LOG : performs
+    APP_USER o|--o{ RECONCILIATION_ITEM : reviews
 
     WALLET ||--o{ LEDGER_ENTRY : records
 
-    PAYMENT ||--o{ LEDGER_ENTRY : generates
-    PAYMENT ||--o{ REFUND_REQUEST : has
-    PAYMENT o|--o{ NOTIFICATION : triggers
-
     BILLER ||--o{ SERVICE : provides
+    BILLER ||--o{ PROMOTION : offers
+    BILLER ||--o{ PAYMENT : billed_to
+    BILLER ||--o{ SETTLEMENT_FILE : sends
+
+    SERVICE ||--o{ BILL_INQUIRY : queried_for
     SERVICE ||--o{ PAYMENT : used_for
 
-    BILLER ||--o{ SETTLEMENT_FILE : receives
+    BILL_INQUIRY o|--o| PAYMENT : initiates
+    IDEMPOTENCY_RECORD ||--o| PAYMENT : tracks
+
+    PAYMENT ||--|{ PAYMENT_TRANSITION : logs_history
+    PAYMENT o|--o{ LEDGER_ENTRY : generates
+    PAYMENT ||--o{ REFUND_REQUEST : has
+    PAYMENT o|--o{ NOTIFICATION : triggers
+    PAYMENT o|--o{ RECONCILIATION_ITEM : flagged_in
+
+    SETTLEMENT_FILE ||--o| RECONCILIATION_REPORT : produces
+    RECONCILIATION_REPORT ||--o{ RECONCILIATION_ITEM : contains
