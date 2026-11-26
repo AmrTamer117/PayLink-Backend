@@ -1,114 +1,280 @@
 %%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#ffffff', 'primaryTextColor': '#0f172a', 'primaryBorderColor': '#0f766e', 'lineColor': '#334155', 'secondaryColor': '#f8fafc', 'tertiaryColor': '#f1f5f9', 'fontFamily': 'Inter, Segoe UI, Arial, sans-serif', 'fontSize': '15px'}, 'flowchart': {'curve': 'basis', 'nodeSpacing': 38, 'rankSpacing': 90, 'padding': 20}}}%%
 flowchart LR
     %% ================= PRIMARY ACTORS =================
-    Support["🎧 Support Employee"]
-    Admin["🛠️ Admin"]
-    Agent["🏪 Agent"]
-    Customer["👤 Customer"]
+    subgraph PrimaryActors["Primary Actors"]
+        direction TB
+        Customer["👤 Customer"]
+        Agent["🏪 Agent"]
+        Support["🎧 Support Employee"]
+        Admin["🛠️ Admin"]
+    end
 
     %% ================= SYSTEM BOUNDARY =================
     subgraph PayLink["PayLink Bill-Payment & Wallet System"]
-        %% Support Use Cases
-        UC14(["Search Payment & View History [FR-20]"])
-        UC17(["Review Reconciliation Report [FR-26]"])
-        UC15(["Block / Unblock Account [FR-21]"])
-        UC16(["Approve Refund Request [FR-27]"])
+        direction LR
 
-        %% Admin Use Cases
-        UC21(["View Daily Financial & Failure Reports [FR-28]"])
-        UC18(["Upgrade Customer to Verified [FR-2]"])
-        UC19(["Manage Billers & Services [FR-6]"])
-        UC20(["Configure Fees, Promotions & Limits [FR-24]"])
+        subgraph AccountWallet["Accounts & Wallet"]
+            direction TB
+            UC01(["Register Customer Account and Create Basic Wallet [FR-1]"])
+            UC02(["View Wallet Balance & Transaction History [FR-3]"])
+            UC03(["Top Up Wallet Using Simulated Card [FR-4]"])
+            UC27(["Deposit Cash into Customer Wallet Through Agent Terminal [FR-4]"])
+            UC36(["View Wallet During Authorized Support Investigation [FR-3]"])
+        end
 
-        %% Audit Log
-        UC25(["Record Audit Log [FR-25]"])
+        subgraph InquiryFees["Biller Catalog, Inquiry & Fees"]
+            direction TB
+            UC04(["Browse Available Billers & Required Input Fields [FR-7]"])
+            UC05(["Run Bill Inquiry [FR-8]"])
+            UC09(["Calculate Service Fee & Total [FR-16]"])
+            UC13(["Apply Promotion Fee Waiver (when active) [FR-16]"])
+            UC34(["Validate Inquiry & Reuse Stored Total [FR-8, FR-9]"])
+        end
 
-        %% Agent & Customer Account/Wallet Use Cases
-        UC03(["Top Up Wallet (Card / Agent Cash) [FR-4, FR-5]"])
-        UC07(["Pay Bill on Behalf of Customer [FR-17]"])
-        UC10(["Credit Agent Commission (40%) [FR-17]"])
-        UC01(["Register Account (Basic Level) [FR-1]"])
-        UC02(["View Wallet Balance & History [FR-3]"])
-        UC04(["Browse Billers & Input Fields [FR-7]"])
-        UC12(["Request Refund (Completed Payment) [FR-27]"])
+        subgraph PaymentProcessing["Payment Processing"]
+            direction TB
+            UC06(["Pay Bill [FR-9, FR-10, FR-11, FR-12, FR-15]"])
+            UC07(["Pay Bill on Behalf of Customer [FR-17]"])
+            UC08(["Run Fraud, Payment Limit & Velocity Checks [FR-18, FR-19]"])
+            UC29(["Enforce Payment Idempotency [FR-10]"])
+            UC26(["Hold / Capture / Release Funds [FR-12]"])
+            UC30(["Credit PayLink Service-Fee Income (Completed only) [FR-9, FR-16]"])
+            UC10(["Credit Agent Commission (40%, Completed only) [FR-17]"])
+        end
 
-        %% Bill Inquiry & Payment Core
-        UC06(["Pay Bill [FR-9, FR-10, FR-11, FR-15]"])
-        UC26(["Hold / Release Funds [FR-5, FR-12]"])
-        UC08(["Run Fraud & Limit Checks [FR-18, FR-19]"])
-        UC11(["Send Notification (SMS / Push / Email) [FR-22, FR-23]"])
-        UC05(["Run Bill Inquiry [FR-8]"])
-        UC09(["Calculate Service Fee & Total [FR-16]"])
-        UC13(["Apply Promotion Fee Waiver [FR-16]"])
+        subgraph RefundsSupport["Support & Refunds"]
+            direction TB
+            UC14(["Search Payment & View Full History [FR-20]"])
+            UC15(["Block / Unblock Account [FR-21]"])
+            UC12(["Request Refund for Completed Payment [FR-27]"])
+            UC16(["Approve Refund Request [FR-27]"])
+            UC33(["Reject Refund Request [FR-27]"])
+            UC17(["Review Reconciliation Report & Discrepancies [FR-26]"])
+        end
 
-        %% Scheduled & External-Triggered System Use Cases
-        UC22(["Run Nightly Reconciliation & Batch [FR-26]"])
-        UC23(["Re-Query Unknown Payments [FR-13]"])
-        UC24(["Process TopUpNet Callback [FR-14]"])
+        subgraph IntegrationRecon["Biller Integration & Reconciliation"]
+            direction TB
+            UC22(["Run Nightly Reconciliation [FR-26]"])
+            UC23(["Re-Query Unknown Payments [FR-13]"])
+            UC24(["Process TopUpNet Callback [FR-14]"])
+            UC32(["Submit NetCo Batch Payments & Process Result File [FR-15]"])
+            UC35(["Resolve Unknown Payment after Confirmed Absence [FR-13, FR-26]"])
+        end
+
+        subgraph AdminOperations["Administration"]
+            direction TB
+            UC18(["Upgrade Customer to Verified [FR-2]"])
+            UC19(["Manage Billers & Services [FR-6]"])
+            UC20(["Configure Fees, Promotions & Limits [FR-24]"])
+            UC21(["View Daily Financial & Failure Reports [FR-28]"])
+        end
+
+        subgraph SharedServices["Shared Financial & Compliance Services"]
+            direction TB
+            UC28(["Record Immutable Ledger Entries [FR-5]"])
+            UC25(["Record Audit Log [FR-25]"])
+        end
+
+        subgraph Notifications["Event-Driven Notifications"]
+            direction TB
+            UC11(["Send Event-Driven Notifications [FR-22]"])
+            UC31(["Retry Failed Notifications [FR-23]"])
+        end
+
+        subgraph DesignConstraints["System Constraints (NFRs & Decisions)"]
+            direction TB
+            AccountNote["Registration creates a Basic APP_USER and WALLET. Customers view their own wallet; Support is read-only during authorized investigations; Agents cannot view customer balances/history. Admin alone approves verification upgrades after the agreed verification process."]
+
+            InquiryNote["Inquiry expires after 5 minutes; stored bill amount, fee and total are reused at payment. No partial payments. Promotion waiver applies only while active. NetCo has no live inquiry."]
+
+            LifecycleNote["Section 2.5 only: Initiated → FundsHeld / Rejected; FundsHeld → SentToBiller; SentToBiller → Completed / Failed / Unknown; Unknown → Completed / Failed; Failed → Refunded after release. Completed, Rejected and Refunded are final. A 10-second live timeout leads to Unknown, never directly to Refunded."]
+
+            FraudNote["Limits use totalAmount: single 5–10,000 EGP; daily 5,000 Basic / 30,000 Verified (Cairo midnight). FundsHeld, SentToBiller, Unknown and Completed count daily; Rejected and Failed do not. More than 5 unique attempts in a sliding 60-second window blocks for 10 minutes."]
+
+            MoneyNote["NFR-02: exact decimals; immutable paired AVAILABLE/HELD ledger postings; balances derive only from ledger entries. Hold the full total before biller contact and return it to the original funding wallet. Ledger covers top-ups, deposits, holds, captures, releases, fee income, commissions and approved refunds."]
+
+            IdempotencyNote["Same customer/key and same payload returns the original result; same key with a different payload is rejected (HTTP 409). Duplicate requests cause no additional financial effects or velocity attempts. (NFR-01)"]
+
+            UnknownNote["Re-query at +1, +5 and +15 minutes from initial timeout. If inconclusive or unsupported, remain Unknown with funds held and wait for reconciliation; never auto-refund."]
+
+            CallbackNote["TopUpNet callbacks use shared-secret/HMAC authentication. Ignore and log duplicates with no duplicate financial effects. Conflicting results after a final state do not overwrite it and are flagged for reconciliation."]
+
+            ReconciliationNote["Compare biller settlement files with PayLink payments. Unknown confirmed absent follows Unknown → Failed → Refunded with full hold release. Finalized-payment mismatches are flagged for Support review; record review status/note without changing balances."]
+
+            NetCoNote["NetCo uses BATCH_UPLOAD and next-morning BATCH_RESULT CSV files. Payment stays SentToBiller with funds held until the result: success completes it; failure follows Failed → Refunded after release."]
+
+            RefundNote["Request within 7 calendar days; no active Pending/Approved request. A previously Rejected request does not block a new request. Approval credits bill amount only; original payment stays Completed; fee and commission are not reversed."]
+
+            NotificationNote["Event-driven and asynchronous: payment success/failure, Unknown processing, account upgrade and refund rejection. Payment messages use SMS/Push; Email is for non-payment/account-level messages. Retry failed channels up to 3 times at 30 seconds, 2 minutes and 10 minutes, then mark Undelivered; delivery failure never affects payment state. (FR-23 / NFR-08)"]
+
+            QualityNote["NFR-03: 100 payments/second for 60 seconds. NFR-05/06: provider faults are isolated behind per-biller adapters. NFR-08: at least 70% domain coverage and automated hard-case tests in CI."]
+
+            AuditNote["NFR-07: record actor, timestamp and reason for every money movement and relevant Admin/Support action. Audit failure aborts the associated operation; no financial or state change may remain committed."]
+        end
     end
 
-    %% ================= SECONDARY / EXTERNAL ACTORS =================
-    CardGW["💳 Simulated Card Gateway"]
-    NotifyGW["📩 Notification Providers (SMS / Push / Email)"]
-    Scheduler["⏰ System Scheduler"]
-    Billers["🏢 External Billers (ElectroCo, AquaCo, TopUpNet, NetCo)"]
+    %% ================= EXTERNAL / SECONDARY ACTORS =================
+    subgraph ExternalActors["External / Secondary Actors"]
+        direction TB
+        CardGW["💳 Simulated Card Gateway"]
+        NotifyGW["📩 Notification Providers (SMS / Push / Email)"]
+        Scheduler["⏰ System Scheduler"]
+        ElectroCo["🏢 ElectroCo"]
+        AquaCo["🏢 AquaCo"]
+        TopUpNet["🏢 TopUpNet"]
+        NetCo["🏢 NetCo"]
+    end
 
-    %% ================= PRIMARY ACTOR ASSOCIATIONS (Plain UML Solid Lines) =================
+    %% ================= PRIMARY ACTOR ASSOCIATIONS =================
+    Customer --- UC01
+    Customer --- UC02
+    Customer --- UC03
+    Customer --- UC04
+    Customer --- UC05
+    Customer --- UC06
+    Customer --- UC11
+    Customer --- UC12
+
+    Agent --- UC04
+    Agent --- UC05
+    Agent --- UC07
+    Agent --- UC27
+
     Support --- UC14
-    Support --- UC17
     Support --- UC15
     Support --- UC16
+    Support --- UC17
+    Support --- UC33
+    Support --- UC36
 
-    Admin --- UC21
     Admin --- UC18
     Admin --- UC19
     Admin --- UC20
+    Admin --- UC21
 
-    Agent --- UC03
-    Agent --- UC07
+    %% ================= EXTERNAL ACTOR ASSOCIATIONS =================
+    CardGW --- UC03
 
-    Customer --- UC03
-    Customer --- UC01
-    Customer --- UC02
-    Customer --- UC04
-    Customer --- UC12
-    Customer --- UC06
-    Customer --- UC05
+    NotifyGW --- UC11
+    NotifyGW --- UC31
 
-    %% ================= INCLUDE RELATIONSHIPS (Base -> Included) =================
-    UC07 -.->|"«include»"| UC10
-    UC07 -.->|"«include»"| UC06
+    Scheduler --- UC22
+    Scheduler --- UC23
+    Scheduler --- UC31
+    Scheduler --- UC32
 
-    UC06 -.->|"«include»"| UC26
-    UC06 -.->|"«include»"| UC08
-    UC06 -.->|"«include»"| UC11
-    UC06 -.->|"«include»"| UC09
+    ElectroCo --- UC05
+    ElectroCo --- UC06
+    ElectroCo --- UC22
+    ElectroCo --- UC23
 
+    AquaCo --- UC05
+    AquaCo --- UC06
+    AquaCo --- UC22
+    AquaCo --- UC23
+
+    TopUpNet --- UC05
+    TopUpNet --- UC06
+    TopUpNet --- UC22
+    TopUpNet --- UC23
+    TopUpNet --- UC24
+
+    NetCo --- UC06
+    NetCo --- UC22
+    NetCo --- UC32
+
+    %% ================= INCLUDE RELATIONSHIPS (BASE -> INCLUDED) =================
     UC05 -.->|"«include»"| UC09
 
-    %% Audit Log Inclusions (Money movements & Admin/Support actions - FR-25)
-    UC15 -.->|"«include»"| UC25
+    UC07 -.->|"«include»"| UC06
+
+    UC06 -.->|"«include»"| UC29
+    UC06 -.->|"«include»"| UC08
+    UC06 -.->|"«include»"| UC26
+
+    UC26 -.->|"«include»"| UC28
+    UC26 -.->|"«include»"| UC25
+
+    UC03 -.->|"«include»"| UC28
+    UC03 -.->|"«include»"| UC25
+
+    UC27 -.->|"«include»"| UC28
+    UC27 -.->|"«include»"| UC25
+
+    UC30 -.->|"«include»"| UC28
+    UC30 -.->|"«include»"| UC25
+
+    UC10 -.->|"«include»"| UC28
+    UC10 -.->|"«include»"| UC25
+
+    UC16 -.->|"«include»"| UC28
     UC16 -.->|"«include»"| UC25
+
+    UC35 -.->|"«include»"| UC26
+    UC32 -.->|"«include»"| UC26
+
+    UC15 -.->|"«include»"| UC25
     UC18 -.->|"«include»"| UC25
     UC19 -.->|"«include»"| UC25
     UC20 -.->|"«include»"| UC25
-    UC03 -.->|"«include»"| UC25
-    UC10 -.->|"«include»"| UC25
-    UC26 -.->|"«include»"| UC25
+    UC21 -.->|"«include»"| UC25
+    UC14 -.->|"«include»"| UC25
+    UC17 -.->|"«include»"| UC25
+    UC33 -.->|"«include»"| UC25
+    UC36 -.->|"«include»"| UC25
 
-    %% ================= EXTEND RELATIONSHIPS (Extension -> Base) =================
+    %% ================= EXTEND RELATIONSHIPS (EXTENSION -> BASE) =================
     UC13 -.->|"«extend»"| UC09
+    UC34 -.->|"«extend»"| UC06
+    UC30 -.->|"«extend»"| UC06
+    UC10 -.->|"«extend»"| UC07
+    UC32 -.->|"«extend»"| UC06
+    UC31 -.->|"«extend»"| UC11
 
-    %% ================= SECONDARY ACTOR ASSOCIATIONS =================
-    UC03 --- CardGW
-    UC11 --- NotifyGW
-    UC06 --- Billers
-    UC05 --- Billers
-    UC22 --- Scheduler
-    UC22 --- Billers
-    UC23 --- Scheduler
-    UC23 --- Billers
-    UC24 --- Billers
+    UC11 -.->|"«extend»"| UC06
+    UC11 -.->|"«extend»"| UC18
+    UC11 -.->|"«extend»"| UC33
+
+    UC17 -.->|"«extend»"| UC22
+    UC35 -.->|"«extend»"| UC22
+    UC36 -.->|"«extend»"| UC02
+
+    %% ================= DECISION / DOMAIN NOTES =================
+    UC01 -.- AccountNote
+    UC02 -.- AccountNote
+    UC18 -.- AccountNote
+
+    UC05 -.- InquiryNote
+    UC09 -.- InquiryNote
+    UC13 -.- InquiryNote
+    UC34 -.- InquiryNote
+
+    UC06 -.- LifecycleNote
+    UC08 -.- FraudNote
+    UC26 -.- MoneyNote
+    UC28 -.- MoneyNote
+    UC03 -.- MoneyNote
+    UC27 -.- MoneyNote
+    UC30 -.- MoneyNote
+    UC10 -.- MoneyNote
+    UC16 -.- MoneyNote
+
+    UC29 -.- IdempotencyNote
+    UC23 -.- UnknownNote
+    UC24 -.- CallbackNote
+    UC22 -.- ReconciliationNote
+    UC17 -.- ReconciliationNote
+    UC35 -.- ReconciliationNote
+    UC32 -.- NetCoNote
+    UC12 -.- RefundNote
+    UC16 -.- RefundNote
+    UC33 -.- RefundNote
+    UC11 -.- NotificationNote
+    UC31 -.- NotificationNote
+    UC18 -.- NotificationNote
+    UC33 -.- NotificationNote
+    UC06 -.- QualityNote
+    UC25 -.- AuditNote
 
     %% ================= STYLING =================
     linkStyle default stroke:#334155,stroke-width:1.8px
@@ -118,11 +284,15 @@ flowchart LR
     classDef coreUC fill:#FFFFFF,stroke:#0F766E,stroke-width:2px,color:#134E4A
     classDef sysUC fill:#F1F5F9,stroke:#475569,stroke-width:1.8px,color:#0F172A
     classDef extUC fill:#FEF3C7,stroke:#B45309,stroke-width:1.8px,stroke-dasharray:5 3,color:#78350F
+    classDef note fill:#FFFBEB,stroke:#B45309,stroke-width:1px,color:#78350F,font-size:12px
 
     class Customer,Agent,Support,Admin primaryActor
-    class CardGW,Billers,NotifyGW,Scheduler secondaryActor
-    class UC01,UC02,UC03,UC04,UC05,UC06,UC07,UC12,UC14,UC15,UC16,UC17,UC18,UC19,UC20,UC21,UC22,UC23,UC24 coreUC
-    class UC08,UC09,UC10,UC11,UC25,UC26 sysUC
-    class UC13 extUC
+    class CardGW,NotifyGW,Scheduler,ElectroCo,AquaCo,TopUpNet,NetCo secondaryActor
+    class UC01,UC02,UC03,UC04,UC05,UC06,UC07,UC12,UC14,UC15,UC16,UC17,UC18,UC19,UC20,UC21,UC22,UC23,UC24,UC27,UC32,UC33,UC34,UC35,UC36 coreUC
+    class UC08,UC09,UC10,UC11,UC25,UC26,UC28,UC29,UC30,UC31 sysUC
+    class UC10,UC11,UC13,UC17,UC30,UC31,UC32,UC34,UC35,UC36 extUC
+    class AccountNote,InquiryNote,LifecycleNote,FraudNote,MoneyNote,IdempotencyNote,UnknownNote,CallbackNote,ReconciliationNote,NetCoNote,RefundNote,NotificationNote,QualityNote,AuditNote note
 
     style PayLink fill:#F8FAFC,stroke:#0F172A,stroke-width:2.5px,color:#0F172A
+    style PrimaryActors fill:#EFF6FF,stroke:#1D4ED8,stroke-width:1.5px,color:#1E3A8A
+    style ExternalActors fill:#F5F3FF,stroke:#6D28D9,stroke-width:1.5px,color:#4C1D95
