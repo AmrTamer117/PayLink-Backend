@@ -1,57 +1,77 @@
-%%{init: {'sequence': {'actorMargin': 75, 'messageMargin': 40, 'noteMargin': 12}}}%%
 sequenceDiagram
     autonumber
-    actor Customer
-    participant PP as Payment Processing
-    participant BI as Biller Integration
-    participant AquaCo
-    participant Biller
-    participant Rec as Reconciliation
-    participant AW as Accounts and Wallet
-    participant Notif as Notifications
 
-    Note over PP: Initial State = SentToBiller
-    Note over AW: 350.00 + 2.50 fee = 352.50 EGP in held balance
+    participant BG as BillerGatewayServiceImpl
+    participant EP as EventPublisher
+    participant PS as PaymentServiceImpl
+    participant PR as PaymentRepository
+    participant WS as WalletServiceImpl
+    participant LR as LedgerRepository
+    participant AS as AuditService
+    participant NS as NotificationServiceImpl
+    participant C as Customer
 
-    alt Biller refuses immediately (Hard Case 3)
-        AquaCo->>+BI: Refuse (error code)
-        BI->>-PP: Biller refused (paymentId, reason)
-        activate PP
-        Note over PP: State = SentToBiller -> Failed
-        deactivate PP
-    else No answer within 10s timeout (Unknown)
-        activate BI
-        BI->>+PP: Timeout (10s elapsed)
-        deactivate BI
-        Note over PP: State = SentToBiller -> Unknown<br/>(never auto-refunded)
-        Note over AW: 352.50 EGP stays in held balance
-        Note over PP: Unknown -> Completed on later confirmation<br/>no refund (see section 2.5)
-        deactivate PP
+    Note over BG,PS: A confirmed biller refusal is received, including a late refusal for an Unknown payment.
 
-        alt Biller later refuses (async callback or retry)
-            Biller->>+BI: Refuse (callback or retry)
-            BI->>-PP: Report refusal (paymentId, reason)
-            activate PP
-            Note over PP: State = Unknown -> Failed
-            deactivate PP
-        else Reconciliation finds no payment
-            activate Rec
-            Rec->>+PP: No payment in settlement file (paymentId)
-            deactivate Rec
-            Note over PP: State = Unknown -> Failed
-            deactivate PP
+    BG->>EP: publish(BillerResultReceived: Failed)
+    EP-->>PS: Deliver BillerResultReceived
+
+    PS->>PR: Retrieve Payment by reference
+    PR-->>PS: Payment and current state
+
+    alt State is SentToBiller or Unknown
+
+        Note over PS,PR: Valid transitions: SentToBiller -> Failed or Unknown -> Failed.
+
+        PS->>PR: Persist transition to Failed
+        PR-->>PS: Failed transition saved
+
+        PS->>WS: release() - full held amount
+        WS->>LR: Append paired RELEASE ledger entries
+
+        alt Ledger persistence successful
+
+            LR-->>WS: Ledger entries saved
+
+            WS->>AS: record(actor, RELEASE, Payment, reason)
+
+            alt Audit persistence successful
+
+                AS-->>WS: Audit record saved
+                WS-->>PS: Full amount released
+
+                PS->>PR: Persist transition Failed -> Refunded
+                PR-->>PS: Refunded transition saved
+
+                PS->>EP: publish(PaymentFailed)
+                EP-->>NS: Deliver PaymentFailed asynchronously
+
+                NS-->>C: Send SMS and Push confirming failure and full refund
+
+            else Audit persistence failed
+
+                AS-->>WS: Audit write failed
+
+                Note over PS,AS: Roll back the entire transaction, including Failed transition and ledger postings. No notification event is published.
+
+            end
+
+        else Ledger persistence failed
+
+            LR-->>WS: Ledger write failed
+
+            Note over PS,LR: Roll back the entire transaction. No financial or payment-state changes remain committed.
+
         end
+
+    else Payment already final or invalid state
+
+        Note over PS,PR: Reject or ignore the result. Do not release funds again or overwrite a final state.
+
     end
 
-    activate PP
-    Note over PP: Continues only when state = Failed
-    PP->>+AW: Release hold (paymentId, 352.50 EGP)
-    AW->>AW: Add ledger entry<br/>(-352.50 held, +352.50 available)
-    Note over AW: Held -352.50 EGP, available +352.50 EGP
-    AW-->>-PP: Hold released
-    Note over PP: State = Failed -> Refunded
+    Note over PR,LR: PAYMENT and PAYMENT_TRANSITION record state history. LEDGER_ENTRY contains immutable paired postings&#59; balances are derived from ledger entries.
 
-    PP->>+Notif: Notify failure & refund (customer, paymentId, 352.50 EGP, reason)
-    Notif->>Customer: Send SMS & push (failed - reason, 352.50 EGP refunded)
-    Notif-->>-PP: Notification queued
-    deactivate PP
+    Note over WS,AS: Release the full amount to the original funding wallet (PAYMENT.funding_wallet_id). No service-fee income or agent commission is credited. No Refund entity or REFUND_REQUEST is used.
+
+    Note over EP,NS: PaymentFailed is published only after successful commit. Notification delivery is asynchronous and cannot undo the refund.

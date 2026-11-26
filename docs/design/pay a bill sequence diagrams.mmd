@@ -1,38 +1,472 @@
 sequenceDiagram
-    title PayLink - Pay a Bill
-    actor C as Customer
-    participant P as PayLink
-    participant W as Wallet / Ledger
-    participant E as ElectroCo
-    participant N as Notifications
+    autonumber
 
-    Note over C,W: Initial balance: 500.00 EGP available, 0.00 EGP held
+    actor User as Customer / Agent
 
-    C->>P: Request bill (meter number)
-    P->>E: Inquire bill (via adapter)
-    E-->>P: Bill amount: 350.00 EGP
-    P-->>C: Show bill + fee (2.50) = 352.50 EGP
+    participant PC as PaymentController
+    participant PS as PaymentServiceImpl
+    participant CS as CatalogServiceImpl
+    participant FS as FeeServiceImpl
+    participant FrS as FraudServiceImpl
+    participant WS as WalletServiceImpl
+    participant BG as BillerGatewayServiceImpl
+    participant AF as BillerAdapterFactory
+    participant BA as Selected BillerAdapter
+    participant EB as External Biller
+    participant DB as Existing Repositories
+    participant AS as AuditServiceImpl
+    participant EP as EventPublisher
+    participant CC as CallbackController
+    participant RC as RetryCommand
+    participant NS as NotificationServiceImpl
+    participant Sender as SMS / Push Senders
 
-    C->>P: Confirm payment (idempotency key)
-    P->>P: Check idempotency, limits and fraud rules
-    P->>W: Hold 352.50 EGP
+    Note over User,WS: Customer payment uses Customer wallet. Agent-assisted payment uses Agent wallet, with customerId as beneficiary and agentId as initiator.
 
-    alt Insufficient balance
-        W-->>P: Hold rejected
-        P->>P: Initiated -> Rejected
-        P-->>C: Payment rejected: insufficient balance
-    else Sufficient balance
-        W->>W: Record hold in ledger
-        W-->>P: Hold placed (147.50 available, 352.50 held)
-        P->>P: Initiated -> FundsHeld
-        P->>E: Submit payment (unique reference)
-        P->>P: FundsHeld -> SentToBiller
-        E-->>P: Payment confirmed
-        P->>P: SentToBiller -> Completed
-        P->>W: Finalize hold as charge
-        W->>W: Record ledger entry
-        W-->>P: 147.50 available, 0.00 held
-        P->>P: Credit 2.50 EGP fee income and record audit
-        P->>N: Send SMS and push notification
-        N-->>C: Payment receipt
+    %% BILL INQUIRY
+
+    rect rgb(235,245,255)
+
+        Note over User,DB: PHASE A - BILL INQUIRY
+
+        User->>PC: Select biller and service, submit input values
+
+        PC->>PS: inquire(billerId, serviceId, inputValues)
+
+        PS->>CS: getBiller(), getService()
+
+        CS->>DB: Retrieve BILLER, SERVICE, INPUT_FIELD
+
+        DB-->>CS: Active biller and service configuration
+
+        CS-->>PS: Return configuration
+
+        alt ElectroCo / AquaCo - Live inquiry
+
+            PS->>BG: inquire(billerId, inputValues)
+
+            BG->>AF: Create appropriate adapter
+
+            AF-->>BG: ElectroCoAdapter / AquaCoAdapter
+
+            BG->>BA: inquire(inputValues)
+
+            BA->>EB: Send provider-specific inquiry
+
+            EB-->>BA: Bill amount / error
+
+            BA-->>BG: Normalized result
+
+            BG-->>PS: Return inquiry result
+
+            alt Inquiry successful
+
+                PS->>FS: calculateFee(serviceId, billAmount)
+
+                Note over FS: FeeRule and Promotion are applied using the appropriate FeeStrategy.
+
+                FS-->>PS: Return service fee
+
+                PS->>DB: Save BillInquiry in BILL_INQUIRY
+
+                Note over PS,DB: Save bill amount, fee, total and expiresAt (5 minutes).
+
+                PS-->>PC: Return bill amount, fee and total
+
+                PC-->>User: Display bill details for confirmation
+
+            else Inquiry unsuccessful
+
+                PS-->>PC: Return inquiry error
+
+                PC-->>User: Display failure reason
+
+                Note over PS,DB: No BillInquiry, Payment or financial movement is created.
+
+            end
+
+        else TopUpNet - Amount-based service
+
+            Note over User,PS: No live inquiry is required. The customer supplies the mobile number and top-up amount.
+
+            PS->>FS: calculateFee(serviceId, enteredAmount)
+
+            FS-->>PS: Return fee and total
+
+            PS-->>PC: Return payment quote
+
+            PC-->>User: Display amount, fee and total
+
+        else NetCo - BATCH
+
+            Note over User,EB: No live inquiry. NetCo uses CSV batch processing, with the payable amount obtained through its approved input flow.
+
+        end
+
+    end
+
+    %% PAYMENT EXECUTION
+
+    rect rgb(240,250,240)
+
+        Note over User,DB: PHASE B - PAYMENT EXECUTION
+
+        User->>PC: Confirm payment + idempotencyKey
+
+        PC->>PS: pay(request)
+
+        PS->>DB: Check IDEMPOTENCY_RECORD
+
+        alt Duplicate request - same payload
+
+            DB-->>PS: Existing payment found
+
+            PS-->>PC: Return original payment result
+
+            PC-->>User: Display original result
+
+        else Same key - different payload
+
+            DB-->>PS: Payload mismatch
+
+            PS-->>PC: HTTP 409 Conflict
+
+            PC-->>User: Reject duplicate key reuse
+
+        else New payment request
+
+            opt Inquiry provided
+
+                PS->>DB: Retrieve BillInquiry
+
+                DB-->>PS: Inquiry and expiration information
+
+            end
+
+            alt Inquiry expired or invalid
+
+                PS-->>PC: Reject payment
+
+                PC-->>User: Require a new inquiry
+
+            else Inquiry valid or not required
+
+                Note over PS,DB: Use the stored inquiry amounts. Create Payment with Initiated state and save the IDEMPOTENCY_RECORD.
+
+                PS->>DB: Save Payment and initial PAYMENT_TRANSITION
+
+                PS->>FrS: check(FraudContext)
+
+                Note over FrS: Apply BlockedAccountRule, SingleLimitRule, DailyLimitRule and VelocityRule.
+
+                alt Fraud checks rejected
+
+                    PS->>DB: Transition Initiated -> Rejected
+
+                    PS-->>PC: Return rejection reason
+
+                    PC-->>User: Payment rejected
+
+                    Note over PS,WS: No funds held. No biller request. No financial audit event.
+
+                else Fraud checks passed
+
+                    PS->>WS: hold(totalAmount)
+
+                    WS->>DB: Check wallet and append paired ledger postings
+
+                    alt Insufficient funds
+
+                        WS-->>PS: Hold rejected
+
+                        PS->>DB: Transition Initiated -> Rejected
+
+                        PS-->>PC: Insufficient funds
+
+                        PC-->>User: Reject payment
+
+                    else Hold successful
+
+                        WS->>AS: record(actor, HOLD, Payment, reason)
+
+                        AS-->>WS: Audit result
+
+                        Note over WS,DB: If auditing fails, the associated operation rolls back. Balances are derived from immutable LEDGER_ENTRY records.
+
+                        PS->>DB: Transition Initiated -> FundsHeld
+
+                        %% BILLER DISPATCH
+
+                        PS->>BG: pay(payment request)
+
+                        BG->>AF: Create selected adapter
+
+                        AF-->>BG: Concrete adapter
+
+                        BG->>BA: pay(payment)
+
+                        BA->>EB: Send payment request
+
+                        PS->>DB: Transition FundsHeld -> SentToBiller
+
+                        alt ElectroCo / AquaCo - SYNC
+
+                            EB-->>BA: Success / Failed / Timeout
+
+                            BA-->>BG: Normalized BillerResult
+
+                            BG->>EP: publish(BillerResultReceived)
+
+                        else TopUpNet - ASYNC_CALLBACK
+
+                            EB-->>BA: Accepted
+
+                            BA-->>BG: Accepted
+
+                            BG->>EP: publish(BillerResultReceived: Accepted)
+
+                            Note over PS,EB: Accepted is not Completed. Funds remain held until the final callback.
+
+                        else NetCo - BATCH
+
+                            Note over BA,EB: Upload BATCH_UPLOAD CSV. Remain SentToBiller with funds held until next-morning BATCH_RESULT.
+
+                        end
+
+                        %% COMMON RESULT PROCESSING
+
+                        opt A conclusive result or live timeout is received
+
+                            EP-->>PS: Deliver BillerResultReceived
+
+                            alt Payment already final
+
+                                Note over PS,DB: Ignore late or conflicting results. Do not overwrite final states.
+
+                            else Success
+
+                                PS->>DB: Transition to Completed
+
+                                PS->>WS: charge(totalAmount)
+
+                                WS->>DB: Record final charge in LEDGER_ENTRY
+
+                                WS->>AS: record(CHARGE)
+
+                                AS-->>WS: Audit successful
+
+                                PS->>WS: creditFee(serviceFee)
+
+                                WS->>DB: Credit platform wallet
+
+                                WS->>AS: record(FEE_INCOME)
+
+                                AS-->>WS: Audit successful
+
+                                opt Agent-assisted payment
+
+                                    PS->>FS: calculateCommission(serviceFee)
+
+                                    FS-->>PS: 40% commission
+
+                                    PS->>WS: creditCommission(commission)
+
+                                    WS->>DB: Credit Agent wallet
+
+                                    WS->>AS: record(AGENT_COMMISSION)
+
+                                    AS-->>WS: Audit successful
+
+                                end
+
+                                PS->>EP: publish(PaymentCompleted)
+
+                            else Failed
+
+                                PS->>DB: Transition to Failed and save failure reason
+
+                                PS->>WS: release(totalAmount)
+
+                                WS->>DB: Record paired RELEASE ledger postings
+
+                                WS->>AS: record(RELEASE)
+
+                                AS-->>WS: Audit successful
+
+                                PS->>DB: Transition Failed -> Refunded
+
+                                PS->>EP: publish(PaymentFailed)
+
+                                Note over PS,WS: Full hold released. No agent commission.
+
+                            else Timeout
+
+                                PS->>DB: Transition SentToBiller -> Unknown
+
+                                PS->>EP: publish(PaymentUnknown)
+
+                                PS->>RC: Schedule retries (+1, +5, +15 minutes)
+
+                                Note over PS,WS: Keep funds held. Never refund Unknown automatically.
+
+                            else Accepted
+
+                                Note over PS,WS: Remain SentToBiller. Wait for callback.
+
+                            end
+
+                        end
+
+                        %% CALLBACK
+
+                        opt TopUpNet callback
+
+                            EB->>CC: Send callback
+
+                            CC->>BG: handleCallback(callback)
+
+                            BG->>BG: Authenticate signature and check duplicate event
+
+                            BG->>DB: Persist BILLER_CALLBACK
+
+                            alt New authenticated callback
+
+                                BG->>EP: publish(BillerResultReceived)
+
+                                EP-->>PS: Process callback result
+
+                                Note over PS,DB: Apply the same success/failure result handling. Ignore duplicates and callbacks after final state.
+
+                            else Duplicate / invalid callback
+
+                                BG-->>CC: Reject or ignore callback
+
+                            end
+
+                        end
+
+                        %% NETCO RESULT
+
+                        opt NetCo next-morning result
+
+                            EB-->>BA: BATCH_RESULT CSV
+
+                            BA->>BG: Normalize batch result
+
+                            BG->>EP: publish(BillerResultReceived)
+
+                            EP-->>PS: Process batch result
+
+                            Note over PS,DB: Use the same payment result handling.
+
+                        end
+
+                        %% UNKNOWN RETRIES
+
+                        opt Payment remains Unknown
+
+                            loop Up to 3 scheduled retries
+
+                                Note over RC: +1, +5 and +15 minutes from initial timeout.
+
+                                RC->>PS: execute(payment reference)
+
+                                PS->>BG: queryStatus(payment reference)
+
+                                BG->>AF: Resolve selected adapter
+
+                                AF-->>BG: Adapter
+
+                                BG->>BA: queryStatus(payment reference)
+
+                                BA->>EB: Request payment status
+
+                                EB-->>BA: Status / no response
+
+                                BA-->>BG: Normalized result
+
+                                BG->>EP: Publish result if conclusive
+
+                            end
+
+                            Note over PS,DB: If unresolved after 3 attempts, wait for nightly reconciliation. Payment remains Unknown and funds remain held.
+
+                        end
+
+                        Note over PS,DB: PaymentRepository -> PAYMENT, PAYMENT_TRANSITION. BillInquiryRepository -> BILL_INQUIRY. IdempotencyRepository -> IDEMPOTENCY_RECORD.
+
+                        Note over WS,DB: AccountRepository -> APP_USER. LedgerRepository -> LEDGER_ENTRY. Wallet information -> WALLET.
+
+                        Note over PS,AS: Every financial movement must have a corresponding AUDIT_LOG record. Publish payment events only after successful commit.
+
+                    end
+
+                end
+
+            end
+
+        end
+
+    end
+
+    %% NOTIFICATIONS
+
+    rect rgb(255,248,235)
+
+        Note over EP,Sender: PHASE C - EVENT-DRIVEN NOTIFICATIONS
+
+        alt PaymentUnknown
+
+            EP-->>NS: PaymentUnknown
+
+            NS->>DB: Save NOTIFICATION
+
+            NS->>Sender: Send processing SMS and Push
+
+            Sender-->>NS: Delivery results
+
+        else PaymentCompleted
+
+            EP-->>NS: PaymentCompleted
+
+            NS->>DB: Save NOTIFICATION
+
+            NS->>Sender: Send successful SMS and Push receipt
+
+            Sender-->>NS: Delivery results
+
+        else PaymentFailed
+
+            EP-->>NS: PaymentFailed
+
+            Note over EP,NS: Published after the hold is released and payment reaches Refunded.
+
+            NS->>DB: Save failure and refund notification
+
+            NS->>Sender: Send failure SMS and Push
+
+            Sender-->>NS: Delivery results
+
+        end
+
+        opt Notification delivery failed
+
+            loop Up to 3 retries
+
+                Note over NS: Retry delays: 30 seconds, 2 minutes and 10 minutes.
+
+                NS->>DB: Update retryCount and nextRetryAt
+
+                NS->>Sender: Retry failed channel
+
+                Sender-->>NS: Delivery result
+
+            end
+
+            NS->>DB: Mark NOTIFICATION as UNDELIVERED if retries exhausted
+
+        end
+
+        Note over NS,PS: Notification failures never change the payment outcome. Payment receipts use SMS and Push, not Email.
+
     end
