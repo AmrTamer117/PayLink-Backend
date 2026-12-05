@@ -90,6 +90,89 @@ namespace Common {
     }
 }
 
+namespace Auth_Module {
+    class AuthController {
+        <<controller>>
+        +register(request)
+        +login(request)
+        +refresh(request)
+        +logout(request)
+    }
+    class AuthService {
+        <<interface>>
+        +register(request)
+        +login(request)
+        +refreshToken(token)
+        +logout(token)
+    }
+    class AuthServiceImpl {
+        <<service>>
+    }
+    class SecurityConfig {
+        <<configuration>>
+        +securityFilterChain()
+        +passwordEncoder()
+        +authenticationManager()
+    }
+    class JwtAuthenticationFilter {
+        <<filter>>
+        +doFilterInternal()
+    }
+    class JwtTokenProvider {
+        <<component>>
+        +generateAccessToken(user)
+        +generateRefreshToken()
+        +validateToken(token)
+        +extractUsername(token)
+    }
+    class CustomUserDetailsService {
+        <<service>>
+        +loadUserByUsername(phone)
+    }
+    class RefreshTokenRepository {
+        <<repository>>
+    }
+    class RefreshToken {
+        +String tokenId
+        +String userId
+        +String tokenHash
+        +String deviceInfo
+        +Boolean revoked
+        +DateTime expiresAt
+        +DateTime revokedAt
+        +DateTime createdAt
+    }
+    class RegisterRequest {
+        <<DTO>>
+        +String fullName
+        +String phoneNumber
+        +String email
+        +String password
+        +PreferredLanguage preferredLanguage
+    }
+    class LoginRequest {
+        <<DTO>>
+        +String phoneNumber
+        +String password
+        +String deviceInfo
+    }
+    class AuthResponse {
+        <<DTO>>
+        +String accessToken
+        +String refreshToken
+        +String tokenType
+        +long expiresIn
+        +Role role
+    }
+    class Role {
+        <<enumeration>>
+        CUSTOMER
+        AGENT
+        SUPPORT
+        ADMIN
+    }
+}
+
 namespace Wallet_Module {
     class WalletController {
         <<controller>>
@@ -99,7 +182,7 @@ namespace Wallet_Module {
     }
     class WalletService {
         <<service>>
-        +register()
+        +createCustomerAccount()
         +upgradeToVerified()
         +blockAccount()
         +unblockAccount()
@@ -122,6 +205,7 @@ namespace Wallet_Module {
     class Account {
         <<abstract>>
         +String accountId
+        +Role role
         +String name
         +String phone
         +String email
@@ -131,6 +215,7 @@ namespace Wallet_Module {
         +AccountStatus status
         +DateTime blockedUntil
         +Boolean isManuallyBlocked
+        +DateTime lastLoginAt
     }
     class Customer {
         +VerificationLevel verificationLevel
@@ -139,6 +224,9 @@ namespace Wallet_Module {
         +Decimal commissionRate
         +String shopName
         +String terminalId
+    }
+    class StaffAccount {
+        +String employeeCode
     }
     class Wallet {
         +String walletId
@@ -547,6 +635,20 @@ AuditServiceImpl ..|> AuditService
 AuditServiceImpl --> AuditRepository
 AuditRepository ..> AuditLog
 
+%% ---------- Auth Module ----------
+AuthController --> AuthService
+AuthController ..> RegisterRequest
+AuthController ..> LoginRequest
+AuthController ..> AuthResponse
+AuthServiceImpl ..|> AuthService
+AuthServiceImpl --> RefreshTokenRepository
+AuthServiceImpl --> JwtTokenProvider
+RefreshTokenRepository ..> RefreshToken
+SecurityConfig --> JwtAuthenticationFilter
+JwtAuthenticationFilter --> JwtTokenProvider
+JwtAuthenticationFilter --> CustomUserDetailsService
+AuthResponse --> Role
+
 %% ---------- Wallet: controller > service > repository > entity ----------
 WalletController --> WalletService
 AccountController --> WalletService
@@ -557,6 +659,8 @@ AccountRepository ..> Account
 LedgerRepository ..> LedgerEntry
 Account <|-- Customer
 Account <|-- Agent
+Account <|-- StaffAccount
+Account --> Role
 Account "0..1" *-- "1" Wallet : owns
 Wallet "1" *-- "*" LedgerEntry : records
 Account --> PreferredLanguage
@@ -647,6 +751,10 @@ ReconciliationReport "1" *-- "*" Discrepancy
 Discrepancy --> ReviewStatus
 
 %% ---------- BETWEEN MODULES: service interfaces and events only ----------
+AuthServiceImpl ..> WalletService : creates customer & wallet
+AuthServiceImpl ..> AccountRepository : authenticates user
+AuthServiceImpl ..> AuditService : audits registration & login
+CustomUserDetailsService ..> AccountRepository : loads user details
 PaymentServiceImpl ..> FraudService : fraud check
 PaymentServiceImpl ..> FeeService : fee
 PaymentServiceImpl ..> WalletService : hold charge release
