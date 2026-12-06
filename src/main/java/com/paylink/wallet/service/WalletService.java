@@ -2,6 +2,7 @@ package com.paylink.wallet.service;
 
 import com.paylink.common.model.PreferredLanguage;
 import com.paylink.wallet.model.Customer;
+import com.paylink.wallet.model.Role;
 import com.paylink.wallet.model.VerificationLevel;
 import com.paylink.wallet.model.Wallet;
 import com.paylink.wallet.model.WalletType;
@@ -22,6 +23,7 @@ public class WalletService {
     public Customer createCustomerAccount(String fullName, String phoneNumber, String email,
                                           String passwordHash, PreferredLanguage language) {
         Customer customer = Customer.builder()
+                .role(Role.CUSTOMER)
                 .fullName(fullName)
                 .phoneNumber(phoneNumber)
                 .email(email)

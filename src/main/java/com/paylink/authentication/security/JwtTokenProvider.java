@@ -1,7 +1,6 @@
 package com.paylink.authentication.security;
 
 
-import com.paylink.wallet.model.Account;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.Jwts;
@@ -29,15 +28,15 @@ public class JwtTokenProvider {
         this.accessTokenExpirationMs = accessTokenExpirationMs;
     }
 
-    public String generateAccessToken(Account account) {
+    public String generateAccessToken(CustomUserDetails user) {
         Instant now = Instant.now();
         Instant expiry = now.plusMillis(accessTokenExpirationMs);
 
         return Jwts.builder()
                 .id(UUID.randomUUID().toString())
-                .subject(account.getPhoneNumber())
-                .claim("userId", account.getId())
-                .claim("role", account.getRole().name())
+                .subject(user.getPhoneNumber())
+                .claim("userId", user.getUserId())
+                .claim("role", user.getRole().name())
                 .issuedAt(Date.from(now))
                 .expiration(Date.from(expiry))
                 .signWith(signingKey, Jwts.SIG.HS256)
