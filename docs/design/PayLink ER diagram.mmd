@@ -1,3 +1,4 @@
+
 erDiagram
 
     APP_USER {
@@ -5,7 +6,7 @@ erDiagram
         string role
         string full_name
         string phone_number UK
-        string email UK
+        string email
         string password_hash
         string national_id UK
         string preferred_language
@@ -15,18 +16,6 @@ erDiagram
         datetime blocked_until
         string shop_name
         string terminal_id UK
-        datetime last_login_at
-        datetime created_at
-    }
-
-    REFRESH_TOKEN {
-        bigint id PK
-        bigint user_id FK
-        string token_hash UK
-        string device_info
-        boolean revoked
-        datetime expires_at
-        datetime revoked_at
         datetime created_at
     }
 
@@ -274,30 +263,32 @@ erDiagram
         datetime updated_at
     }
 
-    %% AUTHENTICATION & SESSIONS
-    APP_USER ||--o{ REFRESH_TOKEN : holds
-
     %% ACCOUNTS AND WALLETS
+
     APP_USER o|--o| WALLET : owns
     WALLET ||--o{ LEDGER_ENTRY : records
     APP_USER o|--o{ LEDGER_ENTRY : performs
 
     %% BILLER CATALOG
+
     BILLER ||--o{ SERVICE : provides
     SERVICE ||--o{ INPUT_FIELD : requires
     SERVICE ||--o{ FEE_RULE : has
     BILLER ||--o{ PROMOTION : offers
 
     %% BILL INQUIRY
+
     APP_USER ||--o{ BILL_INQUIRY : requests
     BILLER ||--o{ BILL_INQUIRY : receives
     SERVICE ||--o{ BILL_INQUIRY : queried_for
 
     %% IDEMPOTENCY
+
     APP_USER ||--o{ IDEMPOTENCY_RECORD : scopes
     IDEMPOTENCY_RECORD o|--o| PAYMENT : tracks
 
     %% PAYMENT PROCESSING
+
     APP_USER ||--o{ PAYMENT : makes
     APP_USER o|--o{ PAYMENT : processes_as_agent
     WALLET ||--o{ PAYMENT : funds
@@ -306,27 +297,33 @@ erDiagram
     BILL_INQUIRY o|--o| PAYMENT : initiates
 
     %% PAYMENT HISTORY AND LEDGER
+
     PAYMENT ||--|{ PAYMENT_TRANSITION : has
     PAYMENT o|--o{ LEDGER_ENTRY : generates
 
     %% BILLER CALLBACKS
+
     BILLER ||--o{ BILLER_CALLBACK : sends
     PAYMENT o|--o{ BILLER_CALLBACK : receives
 
     %% REFUNDS
+
     PAYMENT ||--o{ REFUND_REQUEST : has
     APP_USER ||--o{ REFUND_REQUEST : requests
     APP_USER o|--o{ REFUND_REQUEST : reviews
     REFUND_REQUEST o|--o{ LEDGER_ENTRY : generates
 
     %% NOTIFICATIONS
+
     APP_USER ||--o{ NOTIFICATION : receives
     PAYMENT o|--o{ NOTIFICATION : triggers
 
     %% AUDIT LOGGING
+
     APP_USER o|--o{ AUDIT_LOG : performs
 
     %% RECONCILIATION
+
     BILLER ||--o{ SETTLEMENT_FILE : sends
     SETTLEMENT_FILE ||--o| RECONCILIATION_REPORT : produces
     RECONCILIATION_REPORT ||--o{ RECONCILIATION_ITEM : contains
@@ -334,4 +331,5 @@ erDiagram
     APP_USER o|--o{ RECONCILIATION_ITEM : reviews
 
     %% CONFIGURATION
+
     APP_USER o|--o{ CONFIGURATION : updates
