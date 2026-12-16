@@ -59,9 +59,6 @@ public class SettlementFile {
     @Column(name = "error_message", columnDefinition = "text")
     private String errorMessage;
 
-    @Column(name = "source_content", columnDefinition = "text")
-    private String sourceContent;
-
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
