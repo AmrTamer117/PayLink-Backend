@@ -41,6 +41,16 @@ public class WalletService {
     private final LedgerEntryRepository ledgerEntryRepository;
     private final AuditService auditService;
 
+    /**
+     * Registers a new basic customer account and creates its paired EGP customer wallet.
+     *
+     * @param fullName     customer full name
+     * @param phoneNumber  validated Egyptian mobile phone number
+     * @param email        unique customer email address
+     * @param passwordHash BCrypt password hash
+     * @param language     preferred notification language
+     * @return the persisted {@link Customer} entity
+     */
     @Transactional
     public Customer createCustomerAccount(String fullName, String phoneNumber, String email,
                                           String passwordHash, PreferredLanguage language) {
@@ -64,6 +74,13 @@ public class WalletService {
         return customer;
     }
 
+    /**
+     * Computes the current available and held balances of a wallet from its immutable ledger.
+     *
+     * @param walletId target wallet identifier
+     * @return read-only {@link WalletBalanceDto} with scale-2 balances
+     * @throws ResourceNotFoundException if the wallet does not exist
+     */
     @Transactional(readOnly = true)
     public WalletBalanceDto getBalance(Long walletId) {
         Wallet wallet = walletRepository.findById(walletId)
@@ -80,188 +97,183 @@ public class WalletService {
         );
     }
 
+    /**
+     * Reserves funds for an in-progress payment by posting a balancing pair of {@link TransactionType#HOLD}
+     * ledger entries ({@code -totalAmount} AVAILABLE, {@code +totalAmount} HELD) and recording an audit entry.
+     *
+     * @param walletId          funding wallet identifier
+     * @param paymentId         associated payment identifier
+     * @param performedByUserId acting user identifier
+     * @param totalAmount       positive amount to reserve (scale 2)
+     * @param reason            human-readable reason for the ledger and audit log
+     * @throws InvalidRequestException    if {@code totalAmount} is null or non-positive
+     * @throws ResourceNotFoundException  if the wallet does not exist
+     * @throws InsufficientFundsException if the wallet's available balance is below {@code totalAmount}
+     */
     @Transactional
     public void holdFunds(Long walletId, Long paymentId, Long performedByUserId,
                           BigDecimal totalAmount, String reason) {
-        BigDecimal amount = requirePositiveAmount(totalAmount, "Hold amount");
+        BigDecimal amount = validatePositiveAmount(totalAmount, "Hold amount");
         Wallet wallet = lockWallet(walletId);
-        BigDecimal available = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
+        BigDecimal available = requireSufficientAvailable(wallet.getId(), amount);
 
-        if (available.compareTo(amount) < 0) {
-            throw new InsufficientFundsException(
-                    "Insufficient available balance on wallet " + wallet.getId()
-            );
-        }
+        postPair(
+                buildLedgerEntry(wallet.getId(), paymentId, performedByUserId,
+                        TransactionType.HOLD, BalanceBucket.AVAILABLE, amount.negate(), reason),
+                buildLedgerEntry(wallet.getId(), paymentId, performedByUserId,
+                        TransactionType.HOLD, BalanceBucket.HELD, amount, reason)
+        );
 
-        ledgerEntryRepository.save(LedgerEntry.builder()
-                .walletId(wallet.getId())
-                .paymentId(paymentId)
-                .performedByUserId(performedByUserId)
-                .entryType(TransactionType.HOLD)
-                .balanceType(BalanceBucket.AVAILABLE)
-                .amount(amount.negate())
-                .reason(reason)
-                .build());
-
-        ledgerEntryRepository.save(LedgerEntry.builder()
-                .walletId(wallet.getId())
-                .paymentId(paymentId)
-                .performedByUserId(performedByUserId)
-                .entryType(TransactionType.HOLD)
-                .balanceType(BalanceBucket.HELD)
-                .amount(amount)
-                .reason(reason)
-                .build());
-
-        Map<String, Object> oldValue = new LinkedHashMap<>();
-        oldValue.put("availableBalance", available);
-
-        Map<String, Object> newValue = new LinkedHashMap<>();
-        newValue.put("availableBalance", available.subtract(amount));
-        newValue.put("heldAmount", amount);
-        newValue.put("paymentId", paymentId);
-
-        auditService.record(
+        recordWalletAudit(
                 performedByUserId,
                 "WALLET_HOLD",
-                AUDIT_ENTITY_WALLET,
                 wallet.getId(),
-                oldValue,
-                newValue,
+                auditMap("availableBalance", available),
+                auditMap("availableBalance", available.subtract(amount),
+                        "heldAmount", amount,
+                        "paymentId", paymentId),
                 reason
         );
     }
 
+    /**
+     * Finalizes previously held funds by posting {@code -totalAmount} HELD ({@link TransactionType#CHARGE})
+     * on the funding wallet, crediting {@code +serviceFee} AVAILABLE ({@link TransactionType#FEE_INCOME})
+     * on the single PLATFORM wallet, and recording an audit entry in the same transaction.
+     *
+     * @param walletId          funding wallet identifier
+     * @param paymentId         associated payment identifier
+     * @param performedByUserId acting user identifier
+     * @param totalAmount       positive total held amount to capture (scale 2)
+     * @param serviceFee        non-negative PayLink service fee portion (scale 2, {@code <= totalAmount})
+     * @param reason            human-readable reason for the ledger and audit log
+     * @throws InvalidRequestException    if amounts are invalid or {@code serviceFee > totalAmount}
+     * @throws ResourceNotFoundException  if the funding or PLATFORM wallet does not exist
+     * @throws InsufficientFundsException if held balance is below {@code totalAmount} (OQ-19)
+     */
     @Transactional
     public void captureHold(Long walletId, Long paymentId, Long performedByUserId,
                             BigDecimal totalAmount, BigDecimal serviceFee, String reason) {
-        BigDecimal amount = requirePositiveAmount(totalAmount, "Capture amount");
-        BigDecimal fee = requireNonNegativeAmount(serviceFee, "Service fee");
+        BigDecimal amount = validatePositiveAmount(totalAmount, "Capture amount");
+        BigDecimal fee = validateNonNegativeAmount(serviceFee, "Service fee");
         if (fee.compareTo(amount) > 0) {
             throw new InvalidRequestException("Service fee cannot exceed total capture amount");
         }
 
         Wallet wallet = lockWallet(walletId);
-        BigDecimal held = sumBucket(wallet.getId(), BalanceBucket.HELD);
+        BigDecimal held = requireSufficientHeld(wallet.getId(), amount);
+        Wallet platformWallet = lockPlatformWallet();
 
-        if (held.compareTo(amount) < 0) {
-            throw new InsufficientFundsException(
-                    "Insufficient held balance on wallet " + wallet.getId()
-            );
-        }
+        postPair(
+                buildLedgerEntry(wallet.getId(), paymentId, performedByUserId,
+                        TransactionType.CHARGE, BalanceBucket.HELD, amount.negate(), reason),
+                buildLedgerEntry(platformWallet.getId(), paymentId, performedByUserId,
+                        TransactionType.FEE_INCOME, BalanceBucket.AVAILABLE, fee, reason)
+        );
 
-        Wallet platformWallet = walletRepository.findByWalletType(WalletType.PLATFORM)
-                .orElseThrow(() -> new ResourceNotFoundException("Platform wallet not found"));
-
-        ledgerEntryRepository.save(LedgerEntry.builder()
-                .walletId(wallet.getId())
-                .paymentId(paymentId)
-                .performedByUserId(performedByUserId)
-                .entryType(TransactionType.CHARGE)
-                .balanceType(BalanceBucket.HELD)
-                .amount(amount.negate())
-                .reason(reason)
-                .build());
-
-        ledgerEntryRepository.save(LedgerEntry.builder()
-                .walletId(platformWallet.getId())
-                .paymentId(paymentId)
-                .performedByUserId(performedByUserId)
-                .entryType(TransactionType.FEE_INCOME)
-                .balanceType(BalanceBucket.AVAILABLE)
-                .amount(fee)
-                .reason(reason)
-                .build());
-
-        Map<String, Object> oldValue = new LinkedHashMap<>();
-        oldValue.put("heldBalance", held);
-
-        Map<String, Object> newValue = new LinkedHashMap<>();
-        newValue.put("heldBalance", held.subtract(amount));
-        newValue.put("capturedAmount", amount);
-        newValue.put("feeIncome", fee);
-        newValue.put("paymentId", paymentId);
-
-        auditService.record(
+        recordWalletAudit(
                 performedByUserId,
                 "WALLET_CAPTURE",
-                AUDIT_ENTITY_WALLET,
                 wallet.getId(),
-                oldValue,
-                newValue,
+                auditMap("heldBalance", held),
+                auditMap("heldBalance", held.subtract(amount),
+                        "capturedAmount", amount,
+                        "feeIncome", fee,
+                        "paymentId", paymentId),
                 reason
         );
     }
 
+    /**
+     * Alias delegating to {@link #captureHold(Long, Long, Long, BigDecimal, BigDecimal, String)}.
+     *
+     * @param walletId          funding wallet identifier
+     * @param paymentId         associated payment identifier
+     * @param performedByUserId acting user identifier
+     * @param totalAmount       positive total held amount to capture
+     * @param serviceFee        non-negative PayLink service fee portion
+     * @param reason            human-readable reason for the ledger and audit log
+     */
     @Transactional
     public void captureFunds(Long walletId, Long paymentId, Long performedByUserId,
                              BigDecimal totalAmount, BigDecimal serviceFee, String reason) {
         captureHold(walletId, paymentId, performedByUserId, totalAmount, serviceFee, reason);
     }
 
+    /**
+     * Releases previously held funds back to available balance by posting a balancing pair of
+     * {@link TransactionType#RELEASE} entries ({@code -totalAmount} HELD, {@code +totalAmount} AVAILABLE)
+     * and recording an audit entry in the same transaction.
+     *
+     * @param walletId          funding wallet identifier
+     * @param paymentId         associated payment identifier
+     * @param performedByUserId acting user identifier
+     * @param totalAmount       positive held amount to release (scale 2)
+     * @param reason            human-readable reason for the ledger and audit log
+     * @throws InvalidRequestException    if {@code totalAmount} is null or non-positive
+     * @throws ResourceNotFoundException  if the wallet does not exist
+     * @throws InsufficientFundsException if held balance is below {@code totalAmount} (OQ-19)
+     */
     @Transactional
     public void releaseHold(Long walletId, Long paymentId, Long performedByUserId,
                             BigDecimal totalAmount, String reason) {
-        BigDecimal amount = requirePositiveAmount(totalAmount, "Release amount");
+        BigDecimal amount = validatePositiveAmount(totalAmount, "Release amount");
         Wallet wallet = lockWallet(walletId);
-        BigDecimal held = sumBucket(wallet.getId(), BalanceBucket.HELD);
+        BigDecimal held = requireSufficientHeld(wallet.getId(), amount);
 
-        if (held.compareTo(amount) < 0) {
-            throw new InsufficientFundsException(
-                    "Insufficient held balance on wallet " + wallet.getId()
-            );
-        }
+        postPair(
+                buildLedgerEntry(wallet.getId(), paymentId, performedByUserId,
+                        TransactionType.RELEASE, BalanceBucket.HELD, amount.negate(), reason),
+                buildLedgerEntry(wallet.getId(), paymentId, performedByUserId,
+                        TransactionType.RELEASE, BalanceBucket.AVAILABLE, amount, reason)
+        );
 
-        ledgerEntryRepository.save(LedgerEntry.builder()
-                .walletId(wallet.getId())
-                .paymentId(paymentId)
-                .performedByUserId(performedByUserId)
-                .entryType(TransactionType.RELEASE)
-                .balanceType(BalanceBucket.HELD)
-                .amount(amount.negate())
-                .reason(reason)
-                .build());
-
-        ledgerEntryRepository.save(LedgerEntry.builder()
-                .walletId(wallet.getId())
-                .paymentId(paymentId)
-                .performedByUserId(performedByUserId)
-                .entryType(TransactionType.RELEASE)
-                .balanceType(BalanceBucket.AVAILABLE)
-                .amount(amount)
-                .reason(reason)
-                .build());
-
-        Map<String, Object> oldValue = new LinkedHashMap<>();
-        oldValue.put("heldBalance", held);
-
-        Map<String, Object> newValue = new LinkedHashMap<>();
-        newValue.put("heldBalance", held.subtract(amount));
-        newValue.put("releasedAmount", amount);
-        newValue.put("paymentId", paymentId);
-
-        auditService.record(
+        recordWalletAudit(
                 performedByUserId,
                 "WALLET_RELEASE",
-                AUDIT_ENTITY_WALLET,
                 wallet.getId(),
-                oldValue,
-                newValue,
+                auditMap("heldBalance", held),
+                auditMap("heldBalance", held.subtract(amount),
+                        "releasedAmount", amount,
+                        "paymentId", paymentId),
                 reason
         );
     }
 
+    /**
+     * Alias delegating to {@link #releaseHold(Long, Long, Long, BigDecimal, String)}.
+     *
+     * @param walletId          funding wallet identifier
+     * @param paymentId         associated payment identifier
+     * @param performedByUserId acting user identifier
+     * @param totalAmount       positive held amount to release
+     * @param reason            human-readable reason for the ledger and audit log
+     */
     @Transactional
     public void releaseFunds(Long walletId, Long paymentId, Long performedByUserId,
                              BigDecimal totalAmount, String reason) {
         releaseHold(walletId, paymentId, performedByUserId, totalAmount, reason);
     }
 
+    /**
+     * Returns all immutable ledger entries associated with a payment in chronological order.
+     *
+     * @param paymentId payment identifier
+     * @return ordered list of {@link LedgerEntry} rows
+     */
     @Transactional(readOnly = true)
     public List<LedgerEntry> getLedgerEntriesByPaymentId(Long paymentId) {
         return ledgerEntryRepository.findByPaymentIdOrderByCreatedAtAsc(paymentId);
     }
 
+    /**
+     * Provides a read-only customer profile snapshot for cross-module callers without exposing
+     * JPA entities or sensitive credentials.
+     *
+     * @param userId customer account identifier
+     * @return read-only {@link CustomerProfileDto}
+     * @throws ResourceNotFoundException if the customer account or wallet does not exist
+     */
     @Transactional(readOnly = true)
     public CustomerProfileDto getCustomerProfile(Long userId) {
         Account account = accountRepository.findById(userId)
@@ -291,6 +303,31 @@ public class WalletService {
                 .orElseThrow(() -> new ResourceNotFoundException("Wallet not found: " + walletId));
     }
 
+    private Wallet lockPlatformWallet() {
+        return walletRepository.findByWalletType(WalletType.PLATFORM)
+                .orElseThrow(() -> new ResourceNotFoundException("Platform wallet not found"));
+    }
+
+    private BigDecimal requireSufficientAvailable(Long walletId, BigDecimal amount) {
+        BigDecimal available = sumBucket(walletId, BalanceBucket.AVAILABLE);
+        if (available.compareTo(amount) < 0) {
+            throw new InsufficientFundsException(
+                    "Insufficient available balance on wallet " + walletId
+            );
+        }
+        return available;
+    }
+
+    private BigDecimal requireSufficientHeld(Long walletId, BigDecimal amount) {
+        BigDecimal held = sumBucket(walletId, BalanceBucket.HELD);
+        if (held.compareTo(amount) < 0) {
+            throw new InsufficientFundsException(
+                    "Insufficient held balance on wallet " + walletId
+            );
+        }
+        return held;
+    }
+
     private BigDecimal sumBucket(Long walletId, BalanceBucket bucket) {
         BigDecimal sum = ledgerEntryRepository.sumAmountByWalletIdAndBalanceType(walletId, bucket);
         if (sum == null) {
@@ -299,17 +336,58 @@ public class WalletService {
         return sum.setScale(MONEY_SCALE, RoundingMode.HALF_UP);
     }
 
-    private BigDecimal requirePositiveAmount(BigDecimal value, String label) {
+    private BigDecimal validatePositiveAmount(BigDecimal value, String label) {
         if (value == null || value.compareTo(BigDecimal.ZERO) <= 0) {
             throw new InvalidRequestException(label + " must be greater than zero");
         }
         return value.setScale(MONEY_SCALE, RoundingMode.HALF_UP);
     }
 
-    private BigDecimal requireNonNegativeAmount(BigDecimal value, String label) {
+    private BigDecimal validateNonNegativeAmount(BigDecimal value, String label) {
         if (value == null || value.compareTo(BigDecimal.ZERO) < 0) {
             throw new InvalidRequestException(label + " must not be negative");
         }
         return value.setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+    }
+
+    private void postPair(LedgerEntry first, LedgerEntry second) {
+        ledgerEntryRepository.save(first);
+        ledgerEntryRepository.save(second);
+    }
+
+    private LedgerEntry buildLedgerEntry(Long walletId, Long paymentId, Long performedByUserId,
+                                         TransactionType entryType, BalanceBucket balanceType,
+                                         BigDecimal amount, String reason) {
+        return LedgerEntry.builder()
+                .walletId(walletId)
+                .paymentId(paymentId)
+                .performedByUserId(performedByUserId)
+                .entryType(entryType)
+                .balanceType(balanceType)
+                .amount(amount)
+                .reason(reason)
+                .build();
+    }
+
+    private void recordWalletAudit(Long performedByUserId, String action, Long walletId,
+                                   Map<String, Object> oldValue, Map<String, Object> newValue,
+                                   String reason) {
+        auditService.record(
+                performedByUserId,
+                action,
+                AUDIT_ENTITY_WALLET,
+                walletId,
+                oldValue,
+                newValue,
+                reason
+        );
+    }
+
+    private Map<String, Object> auditMap(Object... keyValues) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        for (int i = 0; i < keyValues.length; i += 2) {
+            map.put((String) keyValues[i], keyValues[i + 1]);
+        }
+        return map;
     }
 }
