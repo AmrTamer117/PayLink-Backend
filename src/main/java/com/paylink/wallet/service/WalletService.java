@@ -5,7 +5,13 @@ import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.PreferredLanguage;
 import com.paylink.common.service.AuditService;
+import com.paylink.common.service.ConfigurationService;
+import com.paylink.wallet.dto.AccountProfileResponse;
+import com.paylink.wallet.dto.AgentCashTopUpRequest;
+import com.paylink.wallet.dto.CardTopUpRequest;
 import com.paylink.wallet.dto.CustomerProfileDto;
+import com.paylink.wallet.dto.PagedTransactionHistoryResponse;
+import com.paylink.wallet.dto.TopUpResponse;
 import com.paylink.wallet.dto.WalletBalanceDto;
 import com.paylink.wallet.model.Account;
 import com.paylink.wallet.model.BalanceBucket;
@@ -25,6 +31,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +47,7 @@ public class WalletService {
     private final WalletRepository walletRepository;
     private final LedgerEntryRepository ledgerEntryRepository;
     private final AuditService auditService;
+    private final ConfigurationService configurationService;
 
     /**
      * Registers a new basic customer account and creates its paired EGP customer wallet.
@@ -295,6 +303,43 @@ public class WalletService {
                 customer.isManuallyBlocked(),
                 customer.getBlockedUntil()
         );
+    }
+
+    @Transactional(readOnly = true)
+    public AccountProfileResponse getAccountProfile(Long userId) {
+        throw new UnsupportedOperationException("Not implemented yet");
+    }
+
+    @Transactional(readOnly = true)
+    public WalletBalanceDto getBalanceByUserId(Long userId) {
+        throw new UnsupportedOperationException("Not implemented yet");
+    }
+
+    @Transactional(readOnly = true)
+    public WalletBalanceDto getBalanceForActor(Long targetCustomerId, Long actorUserId, Role actorRole) {
+        throw new UnsupportedOperationException("Not implemented yet");
+    }
+
+    @Transactional(readOnly = true)
+    public PagedTransactionHistoryResponse getTransactionHistory(
+            Long userId,
+            TransactionType entryType,
+            Instant from,
+            Instant to,
+            int page,
+            int size
+    ) {
+        throw new UnsupportedOperationException("Not implemented yet");
+    }
+
+    @Transactional
+    public TopUpResponse topUpByCard(Long userId, CardTopUpRequest request) {
+        throw new UnsupportedOperationException("Not implemented yet");
+    }
+
+    @Transactional
+    public TopUpResponse topUpByAgentCash(Long agentId, Long customerId, AgentCashTopUpRequest request) {
+        throw new UnsupportedOperationException("Not implemented yet");
     }
 
     private Wallet lockWallet(Long walletId) {
