@@ -1,5 +1,8 @@
 package com.paylink.integration.adapter;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.BillerResult;
 import com.paylink.common.service.ConfigurationService;
@@ -8,6 +11,7 @@ import com.paylink.integration.dto.BillerInquiryResponse;
 import com.paylink.integration.dto.BillerPaymentRequest;
 import com.paylink.integration.dto.BillerPaymentResponse;
 import com.paylink.integration.dto.SettlementRecord;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -15,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -38,6 +43,8 @@ class AquaCoAdapterTest {
 
     private HttpServer server;
     private AquaCoAdapter adapter;
+    private ListAppender<ILoggingEvent> logAppender;
+    private Logger adapterLogger;
 
     @BeforeEach
     void setUp() throws IOException {
@@ -47,10 +54,19 @@ class AquaCoAdapterTest {
         String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
         lenient().when(configurationService.getInt(ConfigurationService.BILLER_TIMEOUT_SECONDS)).thenReturn(5);
         adapter = new AquaCoAdapter(configurationService, baseUrl);
+
+        adapterLogger = (Logger) LoggerFactory.getLogger(AquaCoAdapter.class);
+        logAppender = new ListAppender<>();
+        logAppender.start();
+        adapterLogger.addAppender(logAppender);
     }
 
     @AfterEach
     void tearDown() {
+        if (adapterLogger != null && logAppender != null) {
+            adapterLogger.detachAppender(logAppender);
+            logAppender.stop();
+        }
         if (server != null) {
             server.stop(0);
         }
@@ -89,6 +105,7 @@ class AquaCoAdapterTest {
         assertThat(response.accountIdentifier()).isEqualTo("WTR-100001");
         assertThat(response.customerName()).isEqualTo("Hassan Ibrahim (Mock)");
         assertThat(response.amountDue()).isEqualTo(new BigDecimal("200.00"));
+        assertThat(response.amountDue().scale()).isEqualTo(2);
         assertThat(response.currency()).isEqualTo("EGP");
         assertThat(response.billingPeriod()).isEqualTo("2026-12");
         assertThat(response.status()).isEqualTo("OPEN");
@@ -132,7 +149,7 @@ class AquaCoAdapterTest {
     }
 
     @Test
-    void pay_OverpaymentSoapFault422_NormalizesErrorCodePerOq35AndMasksSecretsPerOq40() {
+    void pay_OverpaymentSoapFault422_NormalizesErrorWithoutRawXmlAndMasksSecretsInResponseAndLogs() {
         server.createContext("/aquaco/ws", exchange -> {
             String faultXml = """
                     <?xml version="1.0" encoding="UTF-8"?>
@@ -144,8 +161,9 @@ class AquaCoAdapterTest {
                           <detail>
                             <aq:AquaCoFault>
                               <aq:ErrorCode>AQ_ERR_OVERPAYMENT_REJECTED</aq:ErrorCode>
-                              <aq:ErrorMessage>Payment amount exceeds billed amount</aq:ErrorMessage>
+                              <aq:ErrorMessage>Bearer secret-bearer-xyz987</aq:ErrorMessage>
                               <aq:AuthToken>super-secret-soap-token-999</aq:AuthToken>
+                              <aq:ApiKey>aquaco-private-key-555</aq:ApiKey>
                             </aq:AquaCoFault>
                           </detail>
                         </soap:Fault>
@@ -161,10 +179,42 @@ class AquaCoAdapterTest {
 
         assertThat(response.result()).isEqualTo(BillerResult.FAILED);
         assertThat(response.errorCode()).isEqualTo("AQ_ERR_OVERPAYMENT_REJECTED");
-        assertThat(response.failureReason()).containsIgnoringCase("exceeds");
+        assertThat(response.failureReason())
+                .containsIgnoringCase("exceeds")
+                .doesNotContain("<")
+                .doesNotContain(">")
+                .doesNotContain("soap:")
+                .doesNotContain("aq:")
+                .doesNotContain("super-secret-soap-token-999")
+                .doesNotContain("aquaco-private-key-555");
         assertThat(response.sanitizedRawResponse())
                 .doesNotContain("super-secret-soap-token-999")
+                .doesNotContain("aquaco-private-key-555")
+                .doesNotContain("secret-bearer-xyz987")
                 .contains("***MASKED***");
+        assertThat(logAppender.list)
+                .extracting(ILoggingEvent::getFormattedMessage)
+                .noneMatch(msg -> msg.contains("super-secret-soap-token-999")
+                        || msg.contains("aquaco-private-key-555")
+                        || msg.contains("secret-bearer-xyz987"));
+    }
+
+    @Test
+    void pay_MalformedXmlResponse_ReturnsCleanNormalizedFailureWithoutThrowingOrLeakingXml() {
+        server.createContext("/aquaco/ws", exchange ->
+                sendXml(exchange, 502, "<html><body><unclosed>Bad Gateway secret <ApiKey>leak-777</ApiKey>"));
+
+        BillerPaymentResponse response = adapter.pay(new BillerPaymentRequest(
+                "AQUACO", "PAY-AQ-MALFORMED", new BigDecimal("200.00"), "EGP", Map.of("subscriberNumber", "WTR-100001")
+        ));
+
+        assertThat(response.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(response.failureReason())
+                .isNotBlank()
+                .doesNotContain("<")
+                .doesNotContain(">")
+                .doesNotContain("leak-777");
+        assertThat(response.sanitizedRawResponse()).doesNotContain("leak-777");
     }
 
     @Test
@@ -242,6 +292,7 @@ class AquaCoAdapterTest {
         assertThat(records.get(0).paymentReference()).isEqualTo("PAY-AQ-001");
         assertThat(records.get(0).billerReference()).isEqualTo("AQC-000001");
         assertThat(records.get(0).amount()).isEqualTo(new BigDecimal("200.00"));
+        assertThat(records.get(0).amount().scale()).isEqualTo(2);
         assertThat(records.get(0).status()).isEqualTo(BillerResult.SUCCESS);
     }
 
@@ -296,10 +347,13 @@ class AquaCoAdapterTest {
 
         assertThat(response.result()).isEqualTo(BillerResult.FAILED);
         assertThat(response.errorCode()).isEqualTo("AQ_ERR_TXN_NOT_FOUND");
-        assertThat(response.failureReason()).containsIgnoringCase("not found");
+        assertThat(response.failureReason())
+                .containsIgnoringCase("not found")
+                .doesNotContain("<")
+                .doesNotContain(">");
     }
 
-    private void sendXml(com.sun.net.httpserver.HttpExchange exchange, int status, String body) throws IOException {
+    private void sendXml(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "text/xml; charset=utf-8");
         exchange.sendResponseHeaders(status, bytes.length);

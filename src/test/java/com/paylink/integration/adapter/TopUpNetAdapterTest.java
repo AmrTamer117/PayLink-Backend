@@ -8,6 +8,7 @@ import com.paylink.integration.dto.BillerInquiryResponse;
 import com.paylink.integration.dto.BillerPaymentRequest;
 import com.paylink.integration.dto.BillerPaymentResponse;
 import com.paylink.integration.dto.SettlementRecord;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -99,19 +100,30 @@ class TopUpNetAdapterTest {
     }
 
     @Test
-    void pay_InvalidRequest400_ReturnsFailedWithNormalizedMessage() {
-        server.createContext("/api/v1/topups", exchange -> sendJson(
-                exchange,
-                400,
-                "{\"error\":\"INVALID_REQUEST\",\"message\":\"mobileNumber must be valid\"}"
-        ));
+    void pay_Http400And503Errors_ReturnNormalizedFailedAndMaskSecrets() {
+        server.createContext("/api/v1/topups", exchange -> {
+            String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (reqBody.contains("PAY-TUN-503")) {
+                sendJson(exchange, 503,
+                        "{\"error\":\"SERVICE_UNAVAILABLE\",\"token\":\"topup-secret-token\"}");
+            } else {
+                sendJson(exchange, 400,
+                        "{\"error\":\"INVALID_REQUEST\",\"message\":\"mobileNumber must be valid\"}");
+            }
+        });
 
-        BillerPaymentResponse response = adapter.pay(new BillerPaymentRequest(
+        BillerPaymentResponse badReq = adapter.pay(new BillerPaymentRequest(
                 "TOPUPNET", "PAY-TUN-BAD", new BigDecimal("50.00"), "EGP", Map.of("mobileNumber", "01012345678")
         ));
+        BillerPaymentResponse outage = adapter.pay(new BillerPaymentRequest(
+                "TOPUPNET", "PAY-TUN-503", new BigDecimal("50.00"), "EGP", Map.of("mobileNumber", "01012345678")
+        ));
 
-        assertThat(response.result()).isEqualTo(BillerResult.FAILED);
-        assertThat(response.errorCode()).isEqualTo("INVALID_REQUEST");
+        assertThat(badReq.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(badReq.errorCode()).isEqualTo("INVALID_REQUEST");
+        assertThat(outage.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(outage.errorCode()).isEqualTo("SERVICE_UNAVAILABLE");
+        assertThat(outage.sanitizedRawResponse()).doesNotContain("topup-secret-token").contains("***MASKED***");
     }
 
     @Test
@@ -139,6 +151,7 @@ class TopUpNetAdapterTest {
         BillerPaymentResponse response = adapter.queryStatus("PAY-TUN-001");
 
         assertThat(response.result()).isEqualTo(BillerResult.ACCEPTED);
+        assertThat(response.result()).isNotEqualTo(BillerResult.SUCCESS);
         assertThat(response.paymentReference()).isEqualTo("PAY-TUN-001");
     }
 
@@ -180,11 +193,18 @@ class TopUpNetAdapterTest {
         assertThat(records).hasSize(2);
         assertThat(records.get(0).status()).isEqualTo(BillerResult.SUCCESS);
         assertThat(records.get(0).amount()).isEqualTo(new BigDecimal("50.00"));
+        assertThat(records.get(0).amount().scale()).isEqualTo(2);
         assertThat(records.get(1).status()).isEqualTo(BillerResult.FAILED);
         assertThat(records.get(1).amount()).isEqualTo(new BigDecimal("25.00"));
     }
 
-    private void sendJson(com.sun.net.httpserver.HttpExchange exchange, int status, String body) throws IOException {
+    @Test
+    void parseSettlementFile_MalformedJson_ThrowsInvalidRequestException() {
+        assertThatThrownBy(() -> adapter.parseSettlementFile("{not-valid-json"))
+                .isInstanceOf(InvalidRequestException.class);
+    }
+
+    private void sendJson(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
         exchange.sendResponseHeaders(status, bytes.length);

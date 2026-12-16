@@ -1,99 +1,301 @@
 package com.paylink.integration.controller;
 
+import com.paylink.authentication.config.SecurityConfig;
+import com.paylink.authentication.security.CustomUserDetailsService;
+import com.paylink.authentication.security.JwtAuthenticationFilter;
+import com.paylink.authentication.security.JwtTokenProvider;
+import com.paylink.biller.model.Biller;
+import com.paylink.biller.repository.BillerRepository;
+import com.paylink.common.event.BillerResultReceived;
+import com.paylink.common.event.DomainEventPublisher;
 import com.paylink.common.exception.GlobalExceptionHandler;
-import com.paylink.integration.dto.CallbackAckResponse;
-import com.paylink.integration.exception.InvalidCallbackSignatureException;
+import com.paylink.common.model.BillerResult;
+import com.paylink.integration.factory.BillerAdapterFactory;
+import com.paylink.integration.model.BillerCallback;
+import com.paylink.integration.model.CallbackProcessingStatus;
+import com.paylink.integration.repository.BillerCallbackRepository;
 import com.paylink.integration.service.BillerGatewayService;
+import com.paylink.integration.util.HmacSignatureVerifier;
 import io.swagger.v3.oas.annotations.Operation;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.ArgumentCaptor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@ExtendWith(MockitoExtension.class)
+@WebMvcTest(controllers = CallbackController.class)
+@Import({
+        SecurityConfig.class,
+        JwtAuthenticationFilter.class,
+        GlobalExceptionHandler.class,
+        BillerGatewayService.class,
+        HmacSignatureVerifier.class
+})
+@TestPropertySource(properties = {
+        "paylink.billers.topupnet.shared-secret=test-topupnet-hmac-secret"
+})
 class CallbackControllerTest {
 
-    @Mock
-    private BillerGatewayService billerGatewayService;
+    private static final String SHARED_SECRET = "test-topupnet-hmac-secret";
+    private static final Long TOPUPNET_BILLER_ID = 3L;
 
+    @Autowired
     private MockMvc mockMvc;
+
+    @Autowired
+    private HmacSignatureVerifier hmacSignatureVerifier;
+
+    @MockitoBean
+    private BillerAdapterFactory billerAdapterFactory;
+
+    @MockitoBean
+    private BillerCallbackRepository callbackRepository;
+
+    @MockitoBean
+    private BillerRepository billerRepository;
+
+    @MockitoBean
+    private DomainEventPublisher domainEventPublisher;
+
+    @MockitoBean
+    private JwtTokenProvider jwtTokenProvider;
+
+    @MockitoBean
+    private CustomUserDetailsService customUserDetailsService;
+
+    private List<BillerCallback> persistedCallbacks;
 
     @BeforeEach
     void setUp() {
-        CallbackController controller = new CallbackController(billerGatewayService);
-        mockMvc = MockMvcBuilders.standaloneSetup(controller)
-                .setControllerAdvice(new GlobalExceptionHandler())
+        persistedCallbacks = new CopyOnWriteArrayList<>();
+
+        Biller topUpNet = Biller.builder()
+                .id(TOPUPNET_BILLER_ID)
+                .code("TOPUPNET")
+                .name("TopUpNet")
                 .build();
+        lenient().when(billerRepository.findByCodeIgnoreCase("TOPUPNET")).thenReturn(Optional.of(topUpNet));
+
+        lenient().when(callbackRepository.save(any(BillerCallback.class))).thenAnswer(inv -> {
+            BillerCallback cb = inv.getArgument(0);
+            persistedCallbacks.add(cb);
+            return cb;
+        });
+        lenient().when(callbackRepository.existsByBillerIdAndExternalEventIdAndProcessingStatus(
+                eq(TOPUPNET_BILLER_ID), any(), eq(CallbackProcessingStatus.PROCESSED)
+        )).thenAnswer(inv -> {
+            String eventId = inv.getArgument(1);
+            return persistedCallbacks.stream().anyMatch(c ->
+                    eventId != null
+                            && eventId.equals(c.getExternalEventId())
+                            && c.getProcessingStatus() == CallbackProcessingStatus.PROCESSED);
+        });
+        lenient().when(callbackRepository.existsByBillerIdAndCallbackReferenceAndPayloadHashAndProcessingStatus(
+                eq(TOPUPNET_BILLER_ID), any(), any(), eq(CallbackProcessingStatus.PROCESSED)
+        )).thenAnswer(inv -> {
+            String ref = inv.getArgument(1);
+            String hash = inv.getArgument(2);
+            return persistedCallbacks.stream().anyMatch(c ->
+                    ref.equals(c.getCallbackReference())
+                            && hash.equals(c.getPayloadHash())
+                            && c.getProcessingStatus() == CallbackProcessingStatus.PROCESSED);
+        });
     }
 
     @Test
-    void handleTopUpNetCallback_ValidSignature_Returns200Processed() throws Exception {
-        when(billerGatewayService.processTopUpNetCallback(any(byte[].class), eq("valid-sig")))
-                .thenReturn(new CallbackAckResponse("PROCESSED", "TUN-EVT-1", "PAY-1", "Callback processed"));
+    void handleTopUpNetCallback_WithoutJwtBearerTokenAndValidSuccessHmac_Returns200PersistsAndEmitsOnce()
+            throws Exception {
+        String body = samplePayload("TUN-EVT-100", "PAY-TUN-100", "success");
+        String sig = sign(body);
 
+        // Intentionally NO Authorization header: SecurityConfig must permit /api/v1/callbacks/** without JWT.
         mockMvc.perform(post("/api/v1/callbacks/topupnet")
-                        .header("X-TopUpNet-Signature", "valid-sig")
+                        .header("X-TopUpNet-Signature", sig)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"eventId\":\"TUN-EVT-1\",\"reference\":\"PAY-1\",\"status\":\"success\"}"))
+                        .content(body))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PROCESSED"))
-                .andExpect(jsonPath("$.eventId").value("TUN-EVT-1"))
-                .andExpect(jsonPath("$.reference").value("PAY-1"));
+                .andExpect(jsonPath("$.eventId").value("TUN-EVT-100"))
+                .andExpect(jsonPath("$.reference").value("PAY-TUN-100"));
+
+        assertThat(persistedCallbacks).hasSize(1);
+        assertThat(persistedCallbacks.get(0).getProcessingStatus()).isEqualTo(CallbackProcessingStatus.PROCESSED);
+
+        ArgumentCaptor<BillerResultReceived> eventCaptor = ArgumentCaptor.forClass(BillerResultReceived.class);
+        verify(domainEventPublisher, times(1)).publish(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().result()).isEqualTo(BillerResult.SUCCESS);
+        assertThat(eventCaptor.getValue().amount()).isEqualTo(new BigDecimal("50.00"));
     }
 
     @Test
-    void handleTopUpNetCallback_DuplicateDelivery_Returns200DuplicateIgnored() throws Exception {
-        when(billerGatewayService.processTopUpNetCallback(any(byte[].class), eq("valid-sig")))
-                .thenReturn(new CallbackAckResponse(
-                        "DUPLICATE_IGNORED", "TUN-EVT-1", "PAY-1", "Duplicate callback ignored"
-                ));
+    void handleTopUpNetCallback_ValidFailedHmac_Returns200AndEmitsNormalizedFailedEvent() throws Exception {
+        String body = samplePayload("TUN-EVT-101", "PAY-TUN-101", "failed");
+        String sig = sign(body);
 
         mockMvc.perform(post("/api/v1/callbacks/topupnet")
-                        .header("X-TopUpNet-Signature", "valid-sig")
+                        .header("X-TopUpNet-Signature", sig)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"eventId\":\"TUN-EVT-1\",\"reference\":\"PAY-1\",\"status\":\"success\"}"))
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PROCESSED"));
+
+        ArgumentCaptor<BillerResultReceived> eventCaptor = ArgumentCaptor.forClass(BillerResultReceived.class);
+        verify(domainEventPublisher, times(1)).publish(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().result()).isEqualTo(BillerResult.FAILED);
+        assertThat(eventCaptor.getValue().failureReason()).isNotBlank();
+    }
+
+    @Test
+    void handleTopUpNetCallback_InvalidSignature_Returns401PersistsInvalidSignatureAndEmitsNoEvent()
+            throws Exception {
+        String body = samplePayload("TUN-EVT-102", "PAY-TUN-102", "success");
+
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", "0".repeat(64))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+
+        assertThat(persistedCallbacks).hasSize(1);
+        assertThat(persistedCallbacks.get(0).getProcessingStatus())
+                .isEqualTo(CallbackProcessingStatus.INVALID_SIGNATURE);
+        verify(domainEventPublisher, never()).publish(any(BillerResultReceived.class));
+    }
+
+    @Test
+    void handleTopUpNetCallback_MissingSignatureHeader_Returns401PersistsInvalidSignatureAndEmitsNoEvent()
+            throws Exception {
+        String body = samplePayload("TUN-EVT-103", "PAY-TUN-103", "success");
+
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+
+        assertThat(persistedCallbacks).hasSize(1);
+        assertThat(persistedCallbacks.get(0).getProcessingStatus())
+                .isEqualTo(CallbackProcessingStatus.INVALID_SIGNATURE);
+        verify(domainEventPublisher, never()).publish(any(BillerResultReceived.class));
+    }
+
+    @Test
+    void handleTopUpNetCallback_UnsignedEmptyBody_Returns401InvalidSignature() throws Exception {
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .contentType(MediaType.APPLICATION_JSON))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+
+        assertThat(persistedCallbacks).hasSize(1);
+        assertThat(persistedCallbacks.get(0).getProcessingStatus())
+                .isEqualTo(CallbackProcessingStatus.INVALID_SIGNATURE);
+        verify(domainEventPublisher, never()).publish(any(BillerResultReceived.class));
+    }
+
+    @Test
+    void handleTopUpNetCallback_DuplicateSentTwice_Returns200DuplicateIgnoredAndEmitsOnlyOnce() throws Exception {
+        String body = samplePayload("TUN-EVT-104", "PAY-TUN-104", "success");
+        String sig = sign(body);
+
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", sig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PROCESSED"));
+
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", sig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("DUPLICATE_IGNORED"));
+
+        assertThat(persistedCallbacks)
+                .extracting(BillerCallback::getProcessingStatus)
+                .containsExactly(CallbackProcessingStatus.PROCESSED, CallbackProcessingStatus.DUPLICATE_IGNORED);
+        verify(domainEventPublisher, times(1)).publish(any(BillerResultReceived.class));
     }
 
     @Test
-    void handleTopUpNetCallback_InvalidSignature_Returns401InvalidSignature() throws Exception {
-        when(billerGatewayService.processTopUpNetCallback(any(byte[].class), eq("bad-sig")))
-                .thenThrow(new InvalidCallbackSignatureException("Invalid TopUpNet callback signature"));
+    void handleTopUpNetCallback_ConcurrentDuplicateHttpRequests_EmitsEventOnlyOnce() throws Exception {
+        String body = samplePayload("TUN-EVT-105", "PAY-TUN-105", "success");
+        String sig = sign(body);
 
-        mockMvc.perform(post("/api/v1/callbacks/topupnet")
-                        .header("X-TopUpNet-Signature", "bad-sig")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"eventId\":\"TUN-EVT-1\",\"reference\":\"PAY-1\",\"status\":\"success\"}"))
-                .andExpect(status().isUnauthorized())
-                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
-    }
+        CountDownLatch bothChecked = new CountDownLatch(2);
+        when(callbackRepository.existsByBillerIdAndExternalEventIdAndProcessingStatus(
+                eq(TOPUPNET_BILLER_ID), eq("TUN-EVT-105"), eq(CallbackProcessingStatus.PROCESSED)
+        )).thenAnswer(inv -> {
+            boolean exists = persistedCallbacks.stream().anyMatch(c ->
+                    "TUN-EVT-105".equals(c.getExternalEventId())
+                            && c.getProcessingStatus() == CallbackProcessingStatus.PROCESSED);
+            bothChecked.countDown();
+            bothChecked.await(300, TimeUnit.MILLISECONDS);
+            return exists;
+        });
 
-    @Test
-    void handleTopUpNetCallback_MissingSignatureHeader_Returns401InvalidSignature() throws Exception {
-        when(billerGatewayService.processTopUpNetCallback(any(byte[].class), isNull()))
-                .thenThrow(new InvalidCallbackSignatureException("Missing TopUpNet callback signature"));
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            CountDownLatch startGate = new CountDownLatch(1);
+            Future<String> req1 = pool.submit(() -> {
+                startGate.await(2, TimeUnit.SECONDS);
+                return mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                                .header("X-TopUpNet-Signature", sig)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString();
+            });
+            Future<String> req2 = pool.submit(() -> {
+                startGate.await(2, TimeUnit.SECONDS);
+                return mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                                .header("X-TopUpNet-Signature", sig)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString();
+            });
+            startGate.countDown();
 
-        mockMvc.perform(post("/api/v1/callbacks/topupnet")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"eventId\":\"TUN-EVT-1\",\"reference\":\"PAY-1\",\"status\":\"success\"}"))
-                .andExpect(status().isUnauthorized())
-                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+            String resp1 = req1.get(5, TimeUnit.SECONDS);
+            String resp2 = req2.get(5, TimeUnit.SECONDS);
+
+            assertThat(List.of(resp1, resp2)).anyMatch(s -> s.contains("\"PROCESSED\""));
+            assertThat(List.of(resp1, resp2)).anyMatch(s -> s.contains("\"DUPLICATE_IGNORED\""));
+            verify(domainEventPublisher, times(1)).publish(any(BillerResultReceived.class));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
@@ -102,5 +304,24 @@ class CallbackControllerTest {
         Operation op = method.getAnnotation(Operation.class);
         assertThat(op).isNotNull();
         assertThat(op.summary()).isNotBlank();
+    }
+
+    private String sign(String body) {
+        return hmacSignatureVerifier.computeHmacSha256Hex(body.getBytes(StandardCharsets.UTF_8), SHARED_SECRET);
+    }
+
+    private String samplePayload(String eventId, String ref, String status) {
+        return """
+                {
+                  "eventId": "%s",
+                  "reference": "%s",
+                  "billerReference": "TUN-000001",
+                  "mobileNumber": "01012345678",
+                  "amount": "50.00",
+                  "currency": "EGP",
+                  "status": "%s",
+                  "timestamp": "2026-12-16T18:20:00Z"
+                }
+                """.formatted(eventId, ref, status);
     }
 }

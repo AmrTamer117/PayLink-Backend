@@ -38,7 +38,7 @@ public class CallbackController {
             @ApiResponse(responseCode = "401", description = "Missing or invalid HMAC signature (INVALID_SIGNATURE)")
     })
     public ResponseEntity<CallbackAckResponse> handleTopUpNetCallback(
-            @RequestBody byte[] rawBody,
+            @RequestBody(required = false) byte[] rawBody,
             @RequestHeader(value = TOPUPNET_SIGNATURE_HEADER, required = false) String signature
     ) {
         CallbackAckResponse response = billerGatewayService.processTopUpNetCallback(rawBody, signature);

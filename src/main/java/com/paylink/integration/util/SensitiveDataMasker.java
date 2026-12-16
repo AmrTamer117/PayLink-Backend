@@ -25,6 +25,10 @@ public final class SensitiveDataMasker {
             "(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]+"
     );
 
+    private static final Pattern QUERY_SECRET_PATTERN = Pattern.compile(
+            "(?i)([?&](?:api[_-]?key|token|access[_-]?token|secret|password)=)([^&\\s]+)"
+    );
+
     private SensitiveDataMasker() {
     }
 
@@ -42,6 +46,8 @@ public final class SensitiveDataMasker {
                 .replaceAll("$1" + Matcher.quoteReplacement(MASK) + "$3");
         sanitized = BEARER_OR_BASIC_PATTERN.matcher(sanitized)
                 .replaceAll("$1 " + Matcher.quoteReplacement(MASK));
+        sanitized = QUERY_SECRET_PATTERN.matcher(sanitized)
+                .replaceAll("$1" + Matcher.quoteReplacement(MASK));
         if (explicitSecret != null && !explicitSecret.isBlank()) {
             sanitized = sanitized.replace(explicitSecret, MASK);
         }

@@ -97,7 +97,9 @@ public class AquaCoAdapter extends AbstractHttpBillerAdapter {
             log.warn("AquaCo inquiry timed out for subscriber={}", subscriberRef);
             throw BillerIntegrationException.timeout("AquaCo bill inquiry timed out");
         } catch (IOException ex) {
-            throw new BillerIntegrationException("Failed to communicate with AquaCo: " + ex.getMessage());
+            throw new BillerIntegrationException(
+                    "Failed to communicate with AquaCo: " + SensitiveDataMasker.mask(ex.getMessage())
+            );
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new BillerIntegrationException("AquaCo bill inquiry was interrupted");
@@ -164,7 +166,23 @@ public class AquaCoAdapter extends AbstractHttpBillerAdapter {
             HttpResponse<String> response = postSoap(soapBody);
             String rawXml = response.body() != null ? response.body() : "";
             String sanitized = SensitiveDataMasker.mask(rawXml);
-            Document doc = parseXmlDocument(rawXml);
+            Document doc;
+            try {
+                doc = parseXmlDocument(rawXml);
+            } catch (BillerIntegrationException ex) {
+                log.warn("AquaCo returned malformed XML for ref={} (HTTP {})",
+                        paymentReference, response.statusCode());
+                return new BillerPaymentResponse(
+                        BILLER_CODE,
+                        paymentReference,
+                        null,
+                        BillerResult.FAILED,
+                        "Water biller returned an unreadable response; please try again later",
+                        "AQ_ERR_MALFORMED_RESPONSE",
+                        sanitized,
+                        Instant.now()
+                );
+            }
 
             if (hasElement(doc, "Fault") || response.statusCode() < 200 || response.statusCode() >= 300) {
                 String errorCode = extractText(doc, "ErrorCode", "HTTP_" + response.statusCode());
@@ -199,7 +217,8 @@ public class AquaCoAdapter extends AbstractHttpBillerAdapter {
             log.warn("AquaCo SOAP request timed out for ref={}", paymentReference);
             return timeoutResponse(paymentReference, BILLER_LABEL);
         } catch (IOException ex) {
-            log.warn("AquaCo SOAP network error for ref={}: {}", paymentReference, ex.getMessage());
+            log.warn("AquaCo SOAP network error for ref={}: {}",
+                    paymentReference, SensitiveDataMasker.mask(ex.getMessage()));
             return timeoutResponse(paymentReference, BILLER_LABEL);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();

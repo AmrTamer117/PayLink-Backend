@@ -99,7 +99,9 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
             log.warn("ElectroCo inquiry timed out for meter={}", meterNumber);
             throw BillerIntegrationException.timeout("ElectroCo bill inquiry timed out");
         } catch (IOException ex) {
-            throw new BillerIntegrationException("Failed to communicate with ElectroCo: " + ex.getMessage());
+            throw new BillerIntegrationException(
+                    "Failed to communicate with ElectroCo: " + SensitiveDataMasker.mask(ex.getMessage())
+            );
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new BillerIntegrationException("ElectroCo bill inquiry was interrupted");
@@ -197,7 +199,8 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
             log.warn("ElectroCo {} timed out for ref={}", operationName, paymentReference);
             return timeoutResponse(paymentReference, BILLER_LABEL);
         } catch (IOException ex) {
-            log.warn("ElectroCo {} network error for ref={}: {}", operationName, paymentReference, ex.getMessage());
+            log.warn("ElectroCo {} network error for ref={}: {}",
+                    operationName, paymentReference, SensitiveDataMasker.mask(ex.getMessage()));
             return timeoutResponse(paymentReference, BILLER_LABEL);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();

@@ -15,7 +15,6 @@ import java.time.Instant;
 abstract class AbstractHttpBillerAdapter implements BillerAdapter {
 
     protected static final int MONEY_SCALE = 2;
-    private static final int DEFAULT_CONNECT_TIMEOUT_SECONDS = 5;
 
     protected final ConfigurationService configurationService;
     protected final String baseUrl;
@@ -24,9 +23,7 @@ abstract class AbstractHttpBillerAdapter implements BillerAdapter {
     protected AbstractHttpBillerAdapter(ConfigurationService configurationService, String baseUrl) {
         this.configurationService = configurationService;
         this.baseUrl = trimTrailingSlash(baseUrl);
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(DEFAULT_CONNECT_TIMEOUT_SECONDS))
-                .build();
+        this.httpClient = HttpClient.newBuilder().build();
     }
 
     protected Duration resolveTimeout() {

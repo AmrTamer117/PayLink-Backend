@@ -4,9 +4,11 @@ import com.paylink.biller.model.Biller;
 import com.paylink.biller.repository.BillerRepository;
 import com.paylink.common.event.BillerResultReceived;
 import com.paylink.common.event.DomainEventPublisher;
+import com.paylink.common.exception.BillerIntegrationException;
 import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.BillerResult;
+import com.paylink.integration.adapter.BillerAdapter;
 import com.paylink.integration.adapter.TopUpNetAdapter;
 import com.paylink.integration.dto.BillerInquiryRequest;
 import com.paylink.integration.dto.BillerInquiryResponse;
@@ -22,26 +24,35 @@ import com.paylink.integration.repository.BillerCallbackRepository;
 import com.paylink.integration.util.HmacSignatureVerifier;
 import com.paylink.integration.util.SensitiveDataMasker;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 @Slf4j
 @Service
 public class BillerGatewayService {
 
     private static final int MONEY_SCALE = 2;
+    private static final int CALLBACK_LOCK_STRIPES = 64;
 
     private final BillerAdapterFactory adapterFactory;
     private final BillerCallbackRepository callbackRepository;
@@ -49,7 +60,33 @@ public class BillerGatewayService {
     private final DomainEventPublisher domainEventPublisher;
     private final HmacSignatureVerifier hmacSignatureVerifier;
     private final ObjectMapper objectMapper;
+    private final PlatformTransactionManager transactionManager;
     private final String topUpNetSharedSecret;
+    private final Object[] callbackLockStripes = initLockStripes();
+
+    @Autowired
+    public BillerGatewayService(
+            BillerAdapterFactory adapterFactory,
+            BillerCallbackRepository callbackRepository,
+            BillerRepository billerRepository,
+            DomainEventPublisher domainEventPublisher,
+            HmacSignatureVerifier hmacSignatureVerifier,
+            ObjectMapper objectMapper,
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider,
+            @Value("${paylink.billers.topupnet.shared-secret:dev-only-topupnet-local-secret}")
+            String topUpNetSharedSecret
+    ) {
+        this(
+                adapterFactory,
+                callbackRepository,
+                billerRepository,
+                domainEventPublisher,
+                hmacSignatureVerifier,
+                objectMapper,
+                transactionManagerProvider != null ? transactionManagerProvider.getIfAvailable() : null,
+                topUpNetSharedSecret
+        );
+    }
 
     public BillerGatewayService(
             BillerAdapterFactory adapterFactory,
@@ -58,7 +95,28 @@ public class BillerGatewayService {
             DomainEventPublisher domainEventPublisher,
             HmacSignatureVerifier hmacSignatureVerifier,
             ObjectMapper objectMapper,
-            @Value("${paylink.billers.topupnet.shared-secret:dev-only-topupnet-local-secret}")
+            String topUpNetSharedSecret
+    ) {
+        this(
+                adapterFactory,
+                callbackRepository,
+                billerRepository,
+                domainEventPublisher,
+                hmacSignatureVerifier,
+                objectMapper,
+                (PlatformTransactionManager) null,
+                topUpNetSharedSecret
+        );
+    }
+
+    private BillerGatewayService(
+            BillerAdapterFactory adapterFactory,
+            BillerCallbackRepository callbackRepository,
+            BillerRepository billerRepository,
+            DomainEventPublisher domainEventPublisher,
+            HmacSignatureVerifier hmacSignatureVerifier,
+            ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager,
             String topUpNetSharedSecret
     ) {
         this.adapterFactory = adapterFactory;
@@ -67,6 +125,7 @@ public class BillerGatewayService {
         this.domainEventPublisher = domainEventPublisher;
         this.hmacSignatureVerifier = hmacSignatureVerifier;
         this.objectMapper = objectMapper;
+        this.transactionManager = transactionManager;
         this.topUpNetSharedSecret = topUpNetSharedSecret;
     }
 
@@ -81,18 +140,27 @@ public class BillerGatewayService {
         if (request == null) {
             throw new InvalidRequestException("Biller payment request is required");
         }
-        return adapterFactory.getAdapter(request.billerCode()).pay(request);
+        BillerAdapter adapter = adapterFactory.getAdapter(request.billerCode());
+        return executeNormalizedPaymentCall(
+                request.billerCode(),
+                request.paymentReference(),
+                () -> adapter.pay(request)
+        );
     }
 
     public BillerPaymentResponse queryStatus(String billerCode, String paymentReference) {
-        return adapterFactory.getAdapter(billerCode).queryStatus(paymentReference);
+        BillerAdapter adapter = adapterFactory.getAdapter(billerCode);
+        return executeNormalizedPaymentCall(
+                billerCode,
+                paymentReference,
+                () -> adapter.queryStatus(paymentReference)
+        );
     }
 
     public List<SettlementRecord> parseSettlementFile(String billerCode, String rawContent) {
         return adapterFactory.getAdapter(billerCode).parseSettlementFile(rawContent);
     }
 
-    @Transactional(noRollbackFor = InvalidCallbackSignatureException.class)
     public CallbackAckResponse processTopUpNetCallback(byte[] rawBody, String signatureHeader) {
         byte[] safeBody = (rawBody != null) ? rawBody : new byte[0];
         String rawText = new String(safeBody, StandardCharsets.UTF_8);
@@ -110,14 +178,14 @@ public class BillerGatewayService {
         if (!hmacSignatureVerifier.verify(safeBody, topUpNetSharedSecret, signatureHeader)) {
             log.warn("Rejected TopUpNet callback with invalid HMAC signature (ref={}, eventId={})",
                     reference, eventId);
-            persistCallback(
+            executeInTransaction(() -> persistCallback(
                     topUpNet.getId(),
                     eventId,
                     reference != null ? reference : "UNKNOWN",
                     payloadHash,
                     sanitizedMap,
                     CallbackProcessingStatus.INVALID_SIGNATURE
-            );
+            ));
             throw new InvalidCallbackSignatureException("Invalid TopUpNet callback signature");
         }
 
@@ -125,68 +193,206 @@ public class BillerGatewayService {
             throw new InvalidRequestException("TopUpNet callback must be valid JSON containing a non-blank reference");
         }
 
-        boolean duplicate = isDuplicateCallback(topUpNet.getId(), eventId, reference, payloadHash);
-        if (duplicate) {
-            log.info("Duplicate TopUpNet callback ignored (ref={}, eventId={})", reference, eventId);
-            persistCallback(
-                    topUpNet.getId(),
-                    eventId,
-                    reference,
-                    payloadHash,
-                    sanitizedMap,
-                    CallbackProcessingStatus.DUPLICATE_IGNORED
-            );
-            return new CallbackAckResponse(
-                    CallbackProcessingStatus.DUPLICATE_IGNORED.name(),
-                    eventId,
-                    reference,
-                    "Duplicate callback already processed and ignored"
-            );
-        }
-
         String rawStatus = extractString(parsedNode, "status");
         BillerResult billerResult = mapCallbackOutcome(rawStatus);
         String billerReference = extractString(parsedNode, "billerReference");
         BigDecimal amount = parseOptionalAmount(extractString(parsedNode, "amount"));
-        String currency = extractString(parsedNode, "currency");
-        if (currency == null) {
-            currency = "EGP";
-        }
+        String rawCurrency = extractString(parsedNode, "currency");
+        String currency = (rawCurrency != null) ? rawCurrency : "EGP";
         Instant occurredAt = parseInstantOrNow(extractString(parsedNode, "timestamp"));
         String failureReason = (billerResult == BillerResult.FAILED)
                 ? "TopUpNet reported that the mobile top-up failed"
                 : null;
 
-        persistCallback(
-                topUpNet.getId(),
-                eventId,
-                reference,
-                payloadHash,
-                sanitizedMap,
-                CallbackProcessingStatus.PROCESSED
-        );
+        Object stripeLock = resolveCallbackLock(topUpNet.getId(), eventId, reference, payloadHash);
+        synchronized (stripeLock) {
+            return executeInTransaction(() -> {
+                if (isDuplicateCallback(topUpNet.getId(), eventId, reference, payloadHash)) {
+                    log.info("Duplicate TopUpNet callback ignored (ref={}, eventId={})", reference, eventId);
+                    persistCallback(
+                            topUpNet.getId(),
+                            eventId,
+                            reference,
+                            payloadHash,
+                            sanitizedMap,
+                            CallbackProcessingStatus.DUPLICATE_IGNORED
+                    );
+                    return new CallbackAckResponse(
+                            CallbackProcessingStatus.DUPLICATE_IGNORED.name(),
+                            eventId,
+                            reference,
+                            "Duplicate callback already processed and ignored"
+                    );
+                }
 
-        BillerResultReceived event = new BillerResultReceived(
-                TopUpNetAdapter.BILLER_CODE,
-                reference,
-                billerReference,
-                eventId,
-                billerResult,
-                amount,
-                currency,
-                failureReason,
-                sanitizedRaw,
-                occurredAt
-        );
-        domainEventPublisher.publish(event);
+                persistCallback(
+                        topUpNet.getId(),
+                        eventId,
+                        reference,
+                        payloadHash,
+                        sanitizedMap,
+                        CallbackProcessingStatus.PROCESSED
+                );
 
-        log.info("Processed TopUpNet callback (ref={}, eventId={}, result={})", reference, eventId, billerResult);
-        return new CallbackAckResponse(
-                CallbackProcessingStatus.PROCESSED.name(),
-                eventId,
-                reference,
-                "Callback processed successfully"
+                BillerResultReceived event = new BillerResultReceived(
+                        TopUpNetAdapter.BILLER_CODE,
+                        reference,
+                        billerReference,
+                        eventId,
+                        billerResult,
+                        amount,
+                        currency,
+                        failureReason,
+                        sanitizedRaw,
+                        occurredAt
+                );
+                domainEventPublisher.publish(event);
+
+                log.info("Processed TopUpNet callback (ref={}, eventId={}, result={})",
+                        reference, eventId, billerResult);
+                return new CallbackAckResponse(
+                        CallbackProcessingStatus.PROCESSED.name(),
+                        eventId,
+                        reference,
+                        "Callback processed successfully"
+                );
+            });
+        }
+    }
+
+    private BillerPaymentResponse executeNormalizedPaymentCall(
+            String billerCode,
+            String paymentReference,
+            Supplier<BillerPaymentResponse> call
+    ) {
+        try {
+            BillerPaymentResponse response = call.get();
+            if (response == null) {
+                return new BillerPaymentResponse(
+                        billerCode,
+                        paymentReference,
+                        null,
+                        BillerResult.FAILED,
+                        "Biller returned an empty response",
+                        "BILLER_EMPTY_RESPONSE",
+                        null,
+                        Instant.now()
+                );
+            }
+            return sanitizeResponse(response);
+        } catch (InvalidRequestException | ResourceNotFoundException ex) {
+            throw ex;
+        } catch (BillerIntegrationException ex) {
+            String maskedDetail = SensitiveDataMasker.mask(ex.getMessage(), topUpNetSharedSecret);
+            if (isTimeoutException(ex)) {
+                log.warn("Biller {} timed out for ref={}: {}", billerCode, paymentReference, maskedDetail);
+                return new BillerPaymentResponse(
+                        billerCode,
+                        paymentReference,
+                        null,
+                        BillerResult.TIMEOUT,
+                        "Biller did not respond within the allowed timeout; payment status is unknown",
+                        "BILLER_TIMEOUT",
+                        maskedDetail,
+                        Instant.now()
+                );
+            }
+            log.warn("Biller {} integration error for ref={}: {}", billerCode, paymentReference, maskedDetail);
+            return new BillerPaymentResponse(
+                    billerCode,
+                    paymentReference,
+                    null,
+                    BillerResult.FAILED,
+                    "Biller could not complete the payment request",
+                    ex.getErrorCode(),
+                    maskedDetail,
+                    Instant.now()
+            );
+        } catch (RuntimeException ex) {
+            String maskedDetail = SensitiveDataMasker.mask(ex.getMessage(), topUpNetSharedSecret);
+            if (hasTimeoutCause(ex)) {
+                log.warn("Biller {} timed out for ref={}: {}", billerCode, paymentReference, maskedDetail);
+                return new BillerPaymentResponse(
+                        billerCode,
+                        paymentReference,
+                        null,
+                        BillerResult.TIMEOUT,
+                        "Biller did not respond within the allowed timeout; payment status is unknown",
+                        "BILLER_TIMEOUT",
+                        maskedDetail,
+                        Instant.now()
+                );
+            }
+            log.warn("Unexpected biller {} failure for ref={}: {}", billerCode, paymentReference, maskedDetail);
+            return new BillerPaymentResponse(
+                    billerCode,
+                    paymentReference,
+                    null,
+                    BillerResult.FAILED,
+                    "Biller could not complete the payment request",
+                    "BILLER_INTEGRATION_ERROR",
+                    maskedDetail,
+                    Instant.now()
+            );
+        }
+    }
+
+    private BillerPaymentResponse sanitizeResponse(BillerPaymentResponse response) {
+        String maskedReason = SensitiveDataMasker.mask(response.failureReason(), topUpNetSharedSecret);
+        String maskedRaw = SensitiveDataMasker.mask(response.sanitizedRawResponse(), topUpNetSharedSecret);
+        return new BillerPaymentResponse(
+                response.billerCode(),
+                response.paymentReference(),
+                response.billerReference(),
+                response.result(),
+                maskedReason,
+                response.errorCode(),
+                maskedRaw,
+                response.timestamp()
         );
+    }
+
+    private boolean isTimeoutException(BillerIntegrationException ex) {
+        return ex.getStatus() == HttpStatus.GATEWAY_TIMEOUT.value()
+                || "BILLER_TIMEOUT".equalsIgnoreCase(ex.getErrorCode())
+                || hasTimeoutCause(ex);
+    }
+
+    private boolean hasTimeoutCause(Throwable throwable) {
+        Throwable cursor = throwable;
+        while (cursor != null) {
+            if (cursor instanceof HttpTimeoutException
+                    || cursor instanceof SocketTimeoutException
+                    || cursor instanceof TimeoutException) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
+    }
+
+    private <T> T executeInTransaction(Supplier<T> action) {
+        if (transactionManager == null) {
+            return action.get();
+        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        return template.execute(status -> action.get());
+    }
+
+    private Object resolveCallbackLock(Long billerId, String eventId, String reference, String payloadHash) {
+        String key = (eventId != null)
+                ? billerId + ":EVT:" + eventId
+                : billerId + ":REF:" + reference + ":" + payloadHash;
+        int stripe = Math.floorMod(key.hashCode(), CALLBACK_LOCK_STRIPES);
+        return callbackLockStripes[stripe];
+    }
+
+    private static Object[] initLockStripes() {
+        Object[] stripes = new Object[CALLBACK_LOCK_STRIPES];
+        for (int i = 0; i < CALLBACK_LOCK_STRIPES; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
     }
 
     private boolean isDuplicateCallback(Long billerId, String eventId, String reference, String payloadHash) {

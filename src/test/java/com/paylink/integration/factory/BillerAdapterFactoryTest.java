@@ -1,7 +1,11 @@
 package com.paylink.integration.factory;
 
 import com.paylink.common.exception.BillerIntegrationException;
+import com.paylink.common.service.ConfigurationService;
+import com.paylink.integration.adapter.AquaCoAdapter;
 import com.paylink.integration.adapter.BillerAdapter;
+import com.paylink.integration.adapter.ElectroCoAdapter;
+import com.paylink.integration.adapter.TopUpNetAdapter;
 import com.paylink.integration.dto.BillerInquiryRequest;
 import com.paylink.integration.dto.BillerInquiryResponse;
 import com.paylink.integration.dto.BillerPaymentRequest;
@@ -10,6 +14,11 @@ import com.paylink.integration.dto.SettlementRecord;
 import com.paylink.integration.util.HmacSignatureVerifier;
 import com.paylink.integration.util.SensitiveDataMasker;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -20,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class BillerAdapterFactoryTest {
 
     @Test
-    void factory_AutoRegistersAllAdaptersByBillerCodeCaseInsensitively() {
+    void factory_AutoRegistersAllThreeBillersByBillerCodeCaseInsensitively() {
         BillerAdapter electroCo = stubAdapter("ELECTROCO");
         BillerAdapter aquaCo = stubAdapter("AQUACO");
         BillerAdapter topUpNet = stubAdapter("TOPUPNET");
@@ -33,29 +42,39 @@ class BillerAdapterFactoryTest {
         assertThat(factory.getAdapter("TopUpNet")).isSameAs(topUpNet);
         assertThat(factory.supports("TOPUPNET")).isTrue();
         assertThat(factory.supports("UNKNOWN")).isFalse();
+        assertThat(factory.supports("  ")).isFalse();
+        assertThat(factory.supports(null)).isFalse();
     }
 
     @Test
-    void factory_AddingNewBillerAdapterRequiresZeroFactoryChanges_HardCase8() {
-        BillerAdapter gasCo = stubAdapter("GASCO");
-        BillerAdapterFactory factory = new BillerAdapterFactory(List.of(
-                stubAdapter("ELECTROCO"),
-                stubAdapter("AQUACO"),
-                stubAdapter("TOPUPNET"),
-                gasCo
-        ));
+    void factory_SpringContextAutoRegistersDummyFourthAdapterBeanWithZeroFactoryChanges() {
+        try (AnnotationConfigApplicationContext ctx =
+                     new AnnotationConfigApplicationContext(SpringPlugAndPlayConfig.class)) {
+            BillerAdapterFactory factory = ctx.getBean(BillerAdapterFactory.class);
 
-        assertThat(factory.getAdapter("GASCO")).isSameAs(gasCo);
-        assertThat(factory.registeredBillerCodes()).hasSize(4);
+            assertThat(factory.registeredBillerCodes())
+                    .containsExactlyInAnyOrder("ELECTROCO", "AQUACO", "TOPUPNET", "GASCO");
+            assertThat(factory.getAdapter("ELECTROCO")).isInstanceOf(ElectroCoAdapter.class);
+            assertThat(factory.getAdapter("AQUACO")).isInstanceOf(AquaCoAdapter.class);
+            assertThat(factory.getAdapter("TOPUPNET")).isInstanceOf(TopUpNetAdapter.class);
+            assertThat(factory.getAdapter("GASCO").billerCode()).isEqualTo("GASCO");
+        }
     }
 
     @Test
-    void factory_UnknownBillerCode_ThrowsUnsupportedBillerException() {
+    void factory_UnknownOrBlankBillerCode_ThrowsCleanDomainException() {
         BillerAdapterFactory factory = new BillerAdapterFactory(List.of(stubAdapter("ELECTROCO")));
 
         assertThatThrownBy(() -> factory.getAdapter("UNKNOWN_BILLER"))
                 .isInstanceOf(BillerIntegrationException.class)
-                .hasMessageContaining("UNKNOWN_BILLER");
+                .hasMessageContaining("UNKNOWN_BILLER")
+                .extracting(ex -> ((BillerIntegrationException) ex).getErrorCode())
+                .isEqualTo("UNSUPPORTED_BILLER");
+
+        assertThatThrownBy(() -> factory.getAdapter("   "))
+                .isInstanceOf(BillerIntegrationException.class)
+                .extracting(ex -> ((BillerIntegrationException) ex).getErrorCode())
+                .isEqualTo("INVALID_BILLER_CODE");
     }
 
     @Test
@@ -87,6 +106,18 @@ class BillerAdapterFactoryTest {
         assertThat(SensitiveDataMasker.mask(headerText))
                 .doesNotContain("eyJhbGciOiJIUzI1NiJ9")
                 .contains("Bearer ***MASKED***");
+
+        String withExplicit = "raw payload leaked my-top-secret-key here";
+        assertThat(SensitiveDataMasker.mask(withExplicit, "my-top-secret-key"))
+                .doesNotContain("my-top-secret-key")
+                .contains("***MASKED***");
+
+        String withQuerySecret = "GET https://biller.eg/api?api_key=live-key-99&token=tok-77";
+        assertThat(SensitiveDataMasker.mask(withQuerySecret))
+                .doesNotContain("live-key-99")
+                .doesNotContain("tok-77")
+                .contains("api_key=***MASKED***")
+                .contains("token=***MASKED***");
     }
 
     @Test
@@ -106,7 +137,46 @@ class BillerAdapterFactoryTest {
         assertThat(verifier.sha256Hex(body)).hasSize(64);
     }
 
-    private BillerAdapter stubAdapter(String code) {
+    @Configuration
+    static class SpringPlugAndPlayConfig {
+
+        @Bean
+        ConfigurationService configurationService() {
+            return Mockito.mock(ConfigurationService.class);
+        }
+
+        @Bean
+        ObjectMapper objectMapper() {
+            return new ObjectMapper();
+        }
+
+        @Bean
+        ElectroCoAdapter electroCoAdapter(ConfigurationService cfg, ObjectMapper mapper) {
+            return new ElectroCoAdapter(cfg, mapper, "http://localhost:8081");
+        }
+
+        @Bean
+        AquaCoAdapter aquaCoAdapter(ConfigurationService cfg) {
+            return new AquaCoAdapter(cfg, "http://localhost:8082");
+        }
+
+        @Bean
+        TopUpNetAdapter topUpNetAdapter(ConfigurationService cfg, ObjectMapper mapper) {
+            return new TopUpNetAdapter(cfg, mapper, "http://localhost:8083");
+        }
+
+        @Bean
+        BillerAdapter dummyFourthGasCoAdapter() {
+            return stubAdapter("GASCO");
+        }
+
+        @Bean
+        BillerAdapterFactory billerAdapterFactory(List<BillerAdapter> adapters) {
+            return new BillerAdapterFactory(adapters);
+        }
+    }
+
+    private static BillerAdapter stubAdapter(String code) {
         return new BillerAdapter() {
             @Override
             public String billerCode() {

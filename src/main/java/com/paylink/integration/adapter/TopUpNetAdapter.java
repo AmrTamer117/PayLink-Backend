@@ -123,7 +123,8 @@ public class TopUpNetAdapter extends AbstractHttpBillerAdapter {
             log.warn("TopUpNet request timed out for ref={}", request.paymentReference());
             return timeoutResponse(request.paymentReference(), BILLER_LABEL);
         } catch (IOException ex) {
-            log.warn("TopUpNet network error for ref={}: {}", request.paymentReference(), ex.getMessage());
+            log.warn("TopUpNet network error for ref={}: {}",
+                    request.paymentReference(), SensitiveDataMasker.mask(ex.getMessage()));
             return timeoutResponse(request.paymentReference(), BILLER_LABEL);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
@@ -153,7 +154,10 @@ public class TopUpNetAdapter extends AbstractHttpBillerAdapter {
         if (rawContent == null || rawContent.isBlank()) {
             return List.of();
         }
-        JsonNode root = objectMapper.readTree(rawContent);
+        JsonNode root = tryParseJson(rawContent);
+        if (root == null) {
+            throw new InvalidRequestException("Invalid TopUpNet JSON settlement file");
+        }
         JsonNode transactions = root.path("transactions");
         if (!transactions.isArray()) {
             return List.of();

@@ -1,5 +1,6 @@
 package com.paylink.integration.adapter;
 
+import com.paylink.common.exception.BillerIntegrationException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.BillerResult;
 import com.paylink.common.service.ConfigurationService;
@@ -8,6 +9,7 @@ import com.paylink.integration.dto.BillerInquiryResponse;
 import com.paylink.integration.dto.BillerPaymentRequest;
 import com.paylink.integration.dto.BillerPaymentResponse;
 import com.paylink.integration.dto.SettlementRecord;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,6 +31,7 @@ import java.util.concurrent.Executors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -58,7 +61,7 @@ class ElectroCoAdapterTest {
     }
 
     @Test
-    void inquire_ValidMeter_ReturnsExactScale2AmountAndCustomerDetails() {
+    void inquire_ValidMeter_ReturnsExactScale2AmountAndReadsTimeoutFromConfig() {
         server.createContext("/api/v1/bills/10000001", exchange -> {
             String json = """
                     {
@@ -81,9 +84,11 @@ class ElectroCoAdapterTest {
         assertThat(response.accountIdentifier()).isEqualTo("10000001");
         assertThat(response.customerName()).isEqualTo("Ahmed Hassan (Mock)");
         assertThat(response.amountDue()).isEqualTo(new BigDecimal("350.00"));
+        assertThat(response.amountDue().scale()).isEqualTo(2);
         assertThat(response.currency()).isEqualTo("EGP");
         assertThat(response.billingPeriod()).isEqualTo("2026-12");
         assertThat(response.status()).isEqualTo("UNPAID");
+        verify(configurationService).getInt(ConfigurationService.BILLER_TIMEOUT_SECONDS);
     }
 
     @Test
@@ -94,6 +99,22 @@ class ElectroCoAdapterTest {
         assertThatThrownBy(() -> adapter.inquire(
                 new BillerInquiryRequest("ELECTROCO", Map.of("meterNumber", "99999999"))
         )).isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    @Test
+    void inquire_Server500_ThrowsCleanBillerIntegrationExceptionWithoutLeakingBody() {
+        server.createContext("/api/v1/bills/10000001", exchange -> sendJson(
+                exchange,
+                500,
+                "{\"error\":\"INTERNAL_ERROR\",\"stackTrace\":\"java.sql.SQLException: internal db host 10.0.0.5\"}"
+        ));
+
+        assertThatThrownBy(() -> adapter.inquire(
+                new BillerInquiryRequest("ELECTROCO", Map.of("meterNumber", "10000001"))
+        ))
+                .isInstanceOf(BillerIntegrationException.class)
+                .hasMessageNotContaining("SQLException")
+                .hasMessageNotContaining("10.0.0.5");
     }
 
     @Test
@@ -150,11 +171,11 @@ class ElectroCoAdapterTest {
     }
 
     @Test
-    void pay_ServiceOutage503_ReturnsFailedWithClearReason() {
+    void pay_Http503Outage_ReturnsFailedAndMasksSecretsWithoutLeakingInternals() {
         server.createContext("/api/v1/payments", exchange -> sendJson(
                 exchange,
                 503,
-                "{\"error\":\"SERVICE_UNAVAILABLE\",\"message\":\"Simulated outage\",\"apiKey\":\"secret-123\"}"
+                "{\"error\":\"SERVICE_UNAVAILABLE\",\"message\":\"Internal node crash\",\"apiKey\":\"secret-123\"}"
         ));
 
         BillerPaymentResponse response = adapter.pay(new BillerPaymentRequest(
@@ -163,7 +184,33 @@ class ElectroCoAdapterTest {
 
         assertThat(response.result()).isEqualTo(BillerResult.FAILED);
         assertThat(response.errorCode()).isEqualTo("SERVICE_UNAVAILABLE");
-        assertThat(response.sanitizedRawResponse()).doesNotContain("secret-123");
+        assertThat(response.failureReason()).doesNotContain("Internal node crash").doesNotContain("secret-123");
+        assertThat(response.sanitizedRawResponse()).doesNotContain("secret-123").contains("***MASKED***");
+    }
+
+    @Test
+    void pay_Http500And400Errors_MapCleanlyWithoutLeakingInternalDetails() {
+        server.createContext("/api/v1/payments", exchange -> {
+            String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (reqBody.contains("PAY-500")) {
+                sendJson(exchange, 500, "{\"error\":\"INTERNAL_ERROR\",\"message\":\"NullPointerException at line 99\"}");
+            } else {
+                sendJson(exchange, 400, "{\"error\":\"INVALID_REQUEST\",\"message\":\"raw internal validation detail\"}");
+            }
+        });
+
+        BillerPaymentResponse err500 = adapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-500", new BigDecimal("100.00"), "EGP", Map.of("meterNumber", "10000001")
+        ));
+        BillerPaymentResponse err400 = adapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-400", new BigDecimal("100.00"), "EGP", Map.of("meterNumber", "10000001")
+        ));
+
+        assertThat(err500.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(err500.failureReason()).doesNotContain("NullPointerException");
+        assertThat(err400.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(err400.errorCode()).isEqualTo("INVALID_REQUEST");
+        assertThat(err400.failureReason()).doesNotContain("raw internal validation detail");
     }
 
     @Test
@@ -204,6 +251,7 @@ class ElectroCoAdapterTest {
         assertThat(records.get(0).paymentReference()).isEqualTo("PAY-ELC-001");
         assertThat(records.get(0).billerReference()).isEqualTo("ELC-000001");
         assertThat(records.get(0).amount()).isEqualTo(new BigDecimal("350.00"));
+        assertThat(records.get(0).amount().scale()).isEqualTo(2);
         assertThat(records.get(0).status()).isEqualTo(BillerResult.SUCCESS);
         assertThat(records.get(1).amount()).isEqualTo(new BigDecimal("125.50"));
     }
@@ -215,7 +263,7 @@ class ElectroCoAdapterTest {
         assertThat(adapter.parseSettlementFile(headerOnly)).isEmpty();
     }
 
-    private void sendJson(com.sun.net.httpserver.HttpExchange exchange, int status, String body) throws IOException {
+    private void sendJson(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
         exchange.sendResponseHeaders(status, bytes.length);
