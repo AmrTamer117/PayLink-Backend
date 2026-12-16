@@ -7,6 +7,7 @@ import com.paylink.payment.model.PaymentStatus;
 import com.paylink.payment.model.PaymentTransition;
 import com.paylink.payment.repository.PaymentRepository;
 import com.paylink.payment.repository.PaymentTransitionRepository;
+import com.paylink.payment.state.PaymentState;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,16 +31,19 @@ public class PaymentTransitionService {
     @Transactional(noRollbackFor = InvalidStateTransitionException.class)
     public Payment transition(Payment payment, PaymentStatus targetState, String reason) {
         PaymentStatus currentState = payment.getState();
-        if (!isAllowedTransition(currentState, targetState)) {
-            reject(currentState, targetState, payment.getId());
+        PaymentState nextState;
+        try {
+            nextState = PaymentState.from(currentState).transitionTo(targetState);
+        } catch (InvalidStateTransitionException exception) {
+            throw reject(currentState, targetState, payment.getId(), exception.getMessage());
         }
 
-        payment.setState(targetState);
+        payment.setState(nextState.status());
         Payment savedPayment = paymentRepository.save(payment);
         PaymentTransition transition = PaymentTransition.builder()
                 .payment(savedPayment)
                 .fromState(currentState)
-                .toState(targetState)
+                .toState(nextState.status())
                 .event(TRANSITION_ACTION)
                 .reason(limit(reason))
                 .transitionedAt(Instant.now())
@@ -48,31 +52,17 @@ public class PaymentTransitionService {
         transitionRepository.save(transition);
         auditService.record(null, TRANSITION_ACTION, PAYMENT_ENTITY, savedPayment.getId(),
                 Map.of("state", currentState.name()),
-                Map.of("state", targetState.name()), auditReason(reason));
+                Map.of("state", nextState.status().name()), auditReason(reason));
         return savedPayment;
     }
 
-    private boolean isAllowedTransition(PaymentStatus currentState, PaymentStatus targetState) {
-        return switch (currentState) {
-            case INITIATED -> targetState == PaymentStatus.FUNDS_HELD
-                    || targetState == PaymentStatus.REJECTED;
-            case FUNDS_HELD -> targetState == PaymentStatus.SENT_TO_BILLER;
-            case SENT_TO_BILLER -> targetState == PaymentStatus.COMPLETED
-                    || targetState == PaymentStatus.FAILED
-                    || targetState == PaymentStatus.UNKNOWN;
-            case UNKNOWN -> targetState == PaymentStatus.COMPLETED
-                    || targetState == PaymentStatus.FAILED;
-            case FAILED -> targetState == PaymentStatus.REFUNDED;
-            case COMPLETED, REFUNDED, REJECTED -> false;
-        };
-    }
-
-    private void reject(PaymentStatus currentState, PaymentStatus targetState, Long paymentId) {
-        String message = "Cannot transition from " + currentState + " to " + targetState;
+    private InvalidStateTransitionException reject(PaymentStatus currentState,
+                                                    PaymentStatus targetState,
+                                                    Long paymentId, String message) {
         auditService.record(null, REJECTION_ACTION, PAYMENT_ENTITY, paymentId,
                 Map.of("state", currentState.name()),
-                Map.of("requestedState", targetState.name()), message);
-        throw new InvalidStateTransitionException(message);
+                Map.of("requestedState", String.valueOf(targetState)), message);
+        return new InvalidStateTransitionException(message);
     }
 
     private String limit(String reason) {
