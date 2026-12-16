@@ -1,5 +1,6 @@
 package com.paylink.integration.adapter;
 
+import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.BillerResult;
 import com.paylink.common.service.ConfigurationService;
 import com.paylink.integration.dto.BillerInquiryRequest;
@@ -25,6 +26,7 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
 
@@ -241,6 +243,60 @@ class AquaCoAdapterTest {
         assertThat(records.get(0).billerReference()).isEqualTo("AQC-000001");
         assertThat(records.get(0).amount()).isEqualTo(new BigDecimal("200.00"));
         assertThat(records.get(0).status()).isEqualTo(BillerResult.SUCCESS);
+    }
+
+    @Test
+    void inquire_UnknownSubscriberFault_ThrowsResourceNotFoundException() {
+        server.createContext("/aquaco/ws", exchange -> {
+            String faultXml = """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:aq="http://aquaco.eg/ws/v1">
+                      <soap:Body>
+                        <soap:Fault>
+                          <faultcode>soap:Client</faultcode>
+                          <faultstring>Unknown AquaCo subscriber</faultstring>
+                          <detail>
+                            <aq:AquaCoFault>
+                              <aq:ErrorCode>AQ_ERR_SUBSCRIBER_NOT_FOUND</aq:ErrorCode>
+                            </aq:AquaCoFault>
+                          </detail>
+                        </soap:Fault>
+                      </soap:Body>
+                    </soap:Envelope>
+                    """;
+            sendXml(exchange, 404, faultXml);
+        });
+
+        assertThatThrownBy(() -> adapter.inquire(
+                new BillerInquiryRequest("AQUACO", Map.of("subscriberNumber", "WTR-MISSING"))
+        )).isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    @Test
+    void queryStatus_UnknownTransactionFault_ReturnsFailedWithNormalizedReason() {
+        server.createContext("/aquaco/ws", exchange -> {
+            String faultXml = """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:aq="http://aquaco.eg/ws/v1">
+                      <soap:Body>
+                        <soap:Fault>
+                          <detail>
+                            <aq:AquaCoFault>
+                              <aq:ErrorCode>AQ_ERR_TXN_NOT_FOUND</aq:ErrorCode>
+                            </aq:AquaCoFault>
+                          </detail>
+                        </soap:Fault>
+                      </soap:Body>
+                    </soap:Envelope>
+                    """;
+            sendXml(exchange, 404, faultXml);
+        });
+
+        BillerPaymentResponse response = adapter.queryStatus("PAY-AQ-UNKNOWN");
+
+        assertThat(response.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(response.errorCode()).isEqualTo("AQ_ERR_TXN_NOT_FOUND");
+        assertThat(response.failureReason()).containsIgnoringCase("not found");
     }
 
     private void sendXml(com.sun.net.httpserver.HttpExchange exchange, int status, String body) throws IOException {

@@ -4,6 +4,7 @@ import com.paylink.common.exception.GlobalExceptionHandler;
 import com.paylink.integration.dto.CallbackAckResponse;
 import com.paylink.integration.exception.InvalidCallbackSignatureException;
 import com.paylink.integration.service.BillerGatewayService;
+import io.swagger.v3.oas.annotations.Operation;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -13,8 +14,12 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.lang.reflect.Method;
+
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -77,5 +82,25 @@ class CallbackControllerTest {
                         .content("{\"eventId\":\"TUN-EVT-1\",\"reference\":\"PAY-1\",\"status\":\"success\"}"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+    }
+
+    @Test
+    void handleTopUpNetCallback_MissingSignatureHeader_Returns401InvalidSignature() throws Exception {
+        when(billerGatewayService.processTopUpNetCallback(any(byte[].class), isNull()))
+                .thenThrow(new InvalidCallbackSignatureException("Missing TopUpNet callback signature"));
+
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"eventId\":\"TUN-EVT-1\",\"reference\":\"PAY-1\",\"status\":\"success\"}"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+    }
+
+    @Test
+    void callbackEndpoint_IsDocumentedWithOpenApiOperation() throws NoSuchMethodException {
+        Method method = CallbackController.class.getMethod("handleTopUpNetCallback", byte[].class, String.class);
+        Operation op = method.getAnnotation(Operation.class);
+        assertThat(op).isNotNull();
+        assertThat(op.summary()).isNotBlank();
     }
 }

@@ -19,15 +19,12 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -36,27 +33,20 @@ import java.util.Map;
 
 @Slf4j
 @Component
-public class ElectroCoAdapter implements BillerAdapter {
+public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
 
     public static final String BILLER_CODE = "ELECTROCO";
-    private static final int MONEY_SCALE = 2;
+    private static final String BILLER_LABEL = "ElectroCo";
 
-    private final ConfigurationService configurationService;
     private final ObjectMapper objectMapper;
-    private final String baseUrl;
-    private final HttpClient httpClient;
 
     public ElectroCoAdapter(
             ConfigurationService configurationService,
             ObjectMapper objectMapper,
             @Value("${paylink.billers.electroco.base-url:http://localhost:8081}") String baseUrl
     ) {
-        this.configurationService = configurationService;
+        super(configurationService, baseUrl);
         this.objectMapper = objectMapper;
-        this.baseUrl = trimTrailingSlash(baseUrl);
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(5))
-                .build();
     }
 
     @Override
@@ -74,10 +64,9 @@ public class ElectroCoAdapter implements BillerAdapter {
             throw new InvalidRequestException("meterNumber is required for ElectroCo inquiry");
         }
 
-        Duration timeout = resolveTimeout();
         HttpRequest httpRequest = HttpRequest.newBuilder()
                 .uri(URI.create(baseUrl + "/api/v1/bills/" + urlEncode(meterNumber)))
-                .timeout(timeout)
+                .timeout(resolveTimeout())
                 .header("Accept", "application/json")
                 .GET()
                 .build();
@@ -95,8 +84,7 @@ public class ElectroCoAdapter implements BillerAdapter {
             }
 
             JsonNode root = objectMapper.readTree(response.body());
-            BigDecimal amountDue = new BigDecimal(root.path("amountDue").asString("0.00"))
-                    .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+            BigDecimal amountDue = parseMoney(root.path("amountDue").asString("0.00"));
             return new BillerInquiryResponse(
                     BILLER_CODE,
                     root.path("meterNumber").asString(meterNumber),
@@ -120,24 +108,16 @@ public class ElectroCoAdapter implements BillerAdapter {
 
     @Override
     public BillerPaymentResponse pay(BillerPaymentRequest request) {
-        if (request == null) {
-            throw new InvalidRequestException("ElectroCo payment request is required");
-        }
+        validateCommonPaymentFields(request, BILLER_LABEL);
         String meterNumber = request.getInput("meterNumber", "meter_number");
         if (meterNumber == null) {
             throw new InvalidRequestException("meterNumber is required for ElectroCo payment");
-        }
-        if (request.paymentReference() == null || request.paymentReference().isBlank()) {
-            throw new InvalidRequestException("paymentReference is required for ElectroCo payment");
-        }
-        if (request.amount() == null || request.amount().compareTo(BigDecimal.ZERO) <= 0) {
-            throw new InvalidRequestException("amount must be positive for ElectroCo payment");
         }
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("reference", request.paymentReference());
         payload.put("meterNumber", meterNumber);
-        payload.put("amount", request.amount().setScale(MONEY_SCALE, RoundingMode.HALF_UP).toPlainString());
+        payload.put("amount", formatMoney(request.amount()));
 
         String jsonBody = objectMapper.writeValueAsString(payload);
         HttpRequest httpRequest = HttpRequest.newBuilder()
@@ -148,28 +128,7 @@ public class ElectroCoAdapter implements BillerAdapter {
                 .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
                 .build();
 
-        try {
-            HttpResponse<String> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
-            return mapPaymentHttpResponse(request.paymentReference(), response);
-        } catch (HttpTimeoutException ex) {
-            log.warn("ElectroCo payment timed out for ref={}", request.paymentReference());
-            return timeoutResponse(request.paymentReference());
-        } catch (IOException ex) {
-            log.warn("ElectroCo network failure for ref={}: {}", request.paymentReference(), ex.getMessage());
-            return new BillerPaymentResponse(
-                    BILLER_CODE,
-                    request.paymentReference(),
-                    null,
-                    BillerResult.TIMEOUT,
-                    "Unable to confirm payment with ElectroCo due to a communication error",
-                    "BILLER_COMMUNICATION_ERROR",
-                    SensitiveDataMasker.mask(ex.getMessage()),
-                    Instant.now()
-            );
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            return timeoutResponse(request.paymentReference());
-        }
+        return executePaymentHttpCall(request.paymentReference(), httpRequest, "payment");
     }
 
     @Override
@@ -185,19 +144,7 @@ public class ElectroCoAdapter implements BillerAdapter {
                 .GET()
                 .build();
 
-        try {
-            HttpResponse<String> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
-            return mapPaymentHttpResponse(paymentReference, response);
-        } catch (HttpTimeoutException ex) {
-            log.warn("ElectroCo status query timed out for ref={}", paymentReference);
-            return timeoutResponse(paymentReference);
-        } catch (IOException ex) {
-            log.warn("ElectroCo status query network error for ref={}: {}", paymentReference, ex.getMessage());
-            return timeoutResponse(paymentReference);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            return timeoutResponse(paymentReference);
-        }
+        return executePaymentHttpCall(paymentReference, httpRequest, "status query");
     }
 
     @Override
@@ -222,20 +169,40 @@ public class ElectroCoAdapter implements BillerAdapter {
             if (cols.size() < 7) {
                 throw new InvalidRequestException("Invalid ElectroCo CSV settlement row: " + line);
             }
-            String paymentRef = cols.get(0).trim();
-            String billerRef = cols.get(1).trim();
-            BigDecimal amount = new BigDecimal(cols.get(3).trim()).setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-            String currency = cols.get(4).trim();
             BillerResult status = "SUCCESS".equalsIgnoreCase(cols.get(5).trim())
                     ? BillerResult.SUCCESS
                     : BillerResult.FAILED;
-            Instant paidAt = Instant.parse(cols.get(6).trim());
-
             records.add(new SettlementRecord(
-                    BILLER_CODE, paymentRef, billerRef, amount, currency, status, paidAt
+                    BILLER_CODE,
+                    cols.get(0).trim(),
+                    cols.get(1).trim(),
+                    parseMoney(cols.get(3).trim()),
+                    cols.get(4).trim(),
+                    status,
+                    Instant.parse(cols.get(6).trim())
             ));
         }
         return List.copyOf(records);
+    }
+
+    private BillerPaymentResponse executePaymentHttpCall(
+            String paymentReference,
+            HttpRequest httpRequest,
+            String operationName
+    ) {
+        try {
+            HttpResponse<String> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            return mapPaymentHttpResponse(paymentReference, response);
+        } catch (HttpTimeoutException ex) {
+            log.warn("ElectroCo {} timed out for ref={}", operationName, paymentReference);
+            return timeoutResponse(paymentReference, BILLER_LABEL);
+        } catch (IOException ex) {
+            log.warn("ElectroCo {} network error for ref={}: {}", operationName, paymentReference, ex.getMessage());
+            return timeoutResponse(paymentReference, BILLER_LABEL);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return timeoutResponse(paymentReference, BILLER_LABEL);
+        }
     }
 
     private BillerPaymentResponse mapPaymentHttpResponse(String paymentRef, HttpResponse<String> response) {
@@ -262,10 +229,9 @@ public class ElectroCoAdapter implements BillerAdapter {
 
         String errorCode = root != null ? root.path("error").asString("HTTP_" + response.statusCode())
                 : "HTTP_" + response.statusCode();
-        String normalizedReason = normalizeErrorReason(errorCode);
         return new BillerPaymentResponse(
                 BILLER_CODE, paymentRef, null, BillerResult.FAILED,
-                normalizedReason, errorCode, sanitized, Instant.now()
+                normalizeErrorReason(errorCode), errorCode, sanitized, Instant.now()
         );
     }
 
@@ -277,24 +243,6 @@ public class ElectroCoAdapter implements BillerAdapter {
             case "INVALID_REQUEST" -> "Invalid electricity bill payment details submitted";
             default -> "ElectroCo declined the electricity bill payment";
         };
-    }
-
-    private BillerPaymentResponse timeoutResponse(String paymentReference) {
-        return new BillerPaymentResponse(
-                BILLER_CODE,
-                paymentReference,
-                null,
-                BillerResult.TIMEOUT,
-                "ElectroCo did not respond within the allowed timeout; payment status is unknown",
-                "BILLER_TIMEOUT",
-                null,
-                Instant.now()
-        );
-    }
-
-    private Duration resolveTimeout() {
-        int seconds = configurationService.getInt(ConfigurationService.BILLER_TIMEOUT_SECONDS);
-        return Duration.ofSeconds(Math.max(seconds, 1));
     }
 
     private JsonNode tryParseJson(String body) {
@@ -315,17 +263,6 @@ public class ElectroCoAdapter implements BillerAdapter {
         }
         String text = child.asString();
         return (text == null || text.isBlank()) ? null : text;
-    }
-
-    private Instant parseInstantOrNow(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return Instant.now();
-        }
-        try {
-            return Instant.parse(raw);
-        } catch (RuntimeException ex) {
-            return Instant.now();
-        }
     }
 
     private List<String> parseCsvLine(String line) {
@@ -358,12 +295,5 @@ public class ElectroCoAdapter implements BillerAdapter {
 
     private String urlEncode(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8);
-    }
-
-    private String trimTrailingSlash(String url) {
-        if (url != null && url.endsWith("/")) {
-            return url.substring(0, url.length() - 1);
-        }
-        return url;
     }
 }

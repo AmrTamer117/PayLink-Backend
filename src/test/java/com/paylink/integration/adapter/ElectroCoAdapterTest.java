@@ -208,6 +208,13 @@ class ElectroCoAdapterTest {
         assertThat(records.get(1).amount()).isEqualTo(new BigDecimal("125.50"));
     }
 
+    @Test
+    void parseSettlementFile_HeaderOnlyCsv_ReturnsEmptyList() {
+        String headerOnly = "reference,biller_reference,meter_number,amount,currency,status,paid_at\n";
+
+        assertThat(adapter.parseSettlementFile(headerOnly)).isEmpty();
+    }
+
     private void sendJson(com.sun.net.httpserver.HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");

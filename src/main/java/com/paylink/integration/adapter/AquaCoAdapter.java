@@ -25,40 +25,29 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.IOException;
 import java.io.StringReader;
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
 @Slf4j
 @Component
-public class AquaCoAdapter implements BillerAdapter {
+public class AquaCoAdapter extends AbstractHttpBillerAdapter {
 
     public static final String BILLER_CODE = "AQUACO";
+    private static final String BILLER_LABEL = "AquaCo";
     private static final String SOAP_NS = "http://schemas.xmlsoap.org/soap/envelope/";
     private static final String AQUACO_NS = "http://aquaco.eg/ws/v1";
-    private static final int MONEY_SCALE = 2;
-
-    private final ConfigurationService configurationService;
-    private final String baseUrl;
-    private final HttpClient httpClient;
 
     public AquaCoAdapter(
             ConfigurationService configurationService,
             @Value("${paylink.billers.aquaco.base-url:http://localhost:8082}") String baseUrl
     ) {
-        this.configurationService = configurationService;
-        this.baseUrl = trimTrailingSlash(baseUrl);
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(5))
-                .build();
+        super(configurationService, baseUrl);
     }
 
     @Override
@@ -93,8 +82,7 @@ public class AquaCoAdapter implements BillerAdapter {
                 throw new BillerIntegrationException(normalizeErrorReason(errorCode));
             }
 
-            BigDecimal dueAmount = new BigDecimal(extractText(doc, "DueAmount", "0.00"))
-                    .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+            BigDecimal dueAmount = parseMoney(extractText(doc, "DueAmount", "0.00"));
             return new BillerInquiryResponse(
                     BILLER_CODE,
                     extractText(doc, "SubscriberRef", subscriberRef),
@@ -118,25 +106,16 @@ public class AquaCoAdapter implements BillerAdapter {
 
     @Override
     public BillerPaymentResponse pay(BillerPaymentRequest request) {
-        if (request == null) {
-            throw new InvalidRequestException("AquaCo payment request is required");
-        }
+        validateCommonPaymentFields(request, BILLER_LABEL);
         String subscriberRef = request.getInput("subscriberNumber", "subscriberRef", "subscriber_number");
         if (subscriberRef == null) {
             throw new InvalidRequestException("subscriberNumber is required for AquaCo payment");
         }
-        if (request.paymentReference() == null || request.paymentReference().isBlank()) {
-            throw new InvalidRequestException("paymentReference is required for AquaCo payment");
-        }
-        if (request.amount() == null || request.amount().compareTo(BigDecimal.ZERO) <= 0) {
-            throw new InvalidRequestException("amount must be positive for AquaCo payment");
-        }
 
-        String formattedAmount = request.amount().setScale(MONEY_SCALE, RoundingMode.HALF_UP).toPlainString();
         String soapBody = "<aq:WaterBillPaymentRequest>"
                 + "<aq:ExternalTxnId>" + xmlEscape(request.paymentReference()) + "</aq:ExternalTxnId>"
                 + "<aq:SubscriberRef>" + xmlEscape(subscriberRef) + "</aq:SubscriberRef>"
-                + "<aq:PaidAmount>" + xmlEscape(formattedAmount) + "</aq:PaidAmount>"
+                + "<aq:PaidAmount>" + xmlEscape(formatMoney(request.amount())) + "</aq:PaidAmount>"
                 + "</aq:WaterBillPaymentRequest>";
 
         return executeSoapPaymentOperation(request.paymentReference(), soapBody);
@@ -163,19 +142,18 @@ public class AquaCoAdapter implements BillerAdapter {
         List<SettlementRecord> records = new ArrayList<>();
         for (int i = 0; i < nodes.getLength(); i++) {
             Element tx = (Element) nodes.item(i);
-            String paymentRef = extractChildText(tx, "ExternalTxnId", "");
-            String receiptNo = extractChildText(tx, "AquaReceiptNo", "");
-            BigDecimal amount = new BigDecimal(extractChildText(tx, "PaidAmount", "0.00"))
-                    .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-            String currency = extractChildText(tx, "CurrencyCode", "EGP");
             String outcome = extractChildText(tx, "PaymentOutcome", "");
             BillerResult status = "CONFIRMED".equalsIgnoreCase(outcome)
                     ? BillerResult.SUCCESS
                     : BillerResult.FAILED;
-            Instant confirmedAt = parseInstantOrNow(extractChildText(tx, "ConfirmedAt", ""));
-
             records.add(new SettlementRecord(
-                    BILLER_CODE, paymentRef, receiptNo, amount, currency, status, confirmedAt
+                    BILLER_CODE,
+                    extractChildText(tx, "ExternalTxnId", ""),
+                    extractChildText(tx, "AquaReceiptNo", ""),
+                    parseMoney(extractChildText(tx, "PaidAmount", "0.00")),
+                    extractChildText(tx, "CurrencyCode", "EGP"),
+                    status,
+                    parseInstantOrNow(extractChildText(tx, "ConfirmedAt", ""))
             ));
         }
         return List.copyOf(records);
@@ -207,36 +185,25 @@ public class AquaCoAdapter implements BillerAdapter {
             Instant confirmedAt = parseInstantOrNow(extractText(doc, "ConfirmedAt", ""));
             if ("CONFIRMED".equalsIgnoreCase(outcome)) {
                 return new BillerPaymentResponse(
-                        BILLER_CODE,
-                        paymentReference,
-                        receiptNo,
-                        BillerResult.SUCCESS,
-                        null,
-                        null,
-                        sanitized,
-                        confirmedAt
+                        BILLER_CODE, paymentReference, receiptNo, BillerResult.SUCCESS,
+                        null, null, sanitized, confirmedAt
                 );
             }
 
             return new BillerPaymentResponse(
-                    BILLER_CODE,
-                    paymentReference,
-                    receiptNo,
-                    BillerResult.FAILED,
+                    BILLER_CODE, paymentReference, receiptNo, BillerResult.FAILED,
                     "AquaCo did not confirm the water bill payment",
-                    "AQ_ERR_UNCONFIRMED",
-                    sanitized,
-                    confirmedAt
+                    "AQ_ERR_UNCONFIRMED", sanitized, confirmedAt
             );
         } catch (HttpTimeoutException ex) {
             log.warn("AquaCo SOAP request timed out for ref={}", paymentReference);
-            return timeoutResponse(paymentReference);
+            return timeoutResponse(paymentReference, BILLER_LABEL);
         } catch (IOException ex) {
             log.warn("AquaCo SOAP network error for ref={}: {}", paymentReference, ex.getMessage());
-            return timeoutResponse(paymentReference);
+            return timeoutResponse(paymentReference, BILLER_LABEL);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return timeoutResponse(paymentReference);
+            return timeoutResponse(paymentReference, BILLER_LABEL);
         }
     }
 
@@ -305,35 +272,6 @@ public class AquaCoAdapter implements BillerAdapter {
         };
     }
 
-    private BillerPaymentResponse timeoutResponse(String paymentReference) {
-        return new BillerPaymentResponse(
-                BILLER_CODE,
-                paymentReference,
-                null,
-                BillerResult.TIMEOUT,
-                "AquaCo did not respond within the allowed timeout; payment status is unknown",
-                "BILLER_TIMEOUT",
-                null,
-                Instant.now()
-        );
-    }
-
-    private Duration resolveTimeout() {
-        int seconds = configurationService.getInt(ConfigurationService.BILLER_TIMEOUT_SECONDS);
-        return Duration.ofSeconds(Math.max(seconds, 1));
-    }
-
-    private Instant parseInstantOrNow(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return Instant.now();
-        }
-        try {
-            return Instant.parse(raw);
-        } catch (RuntimeException ex) {
-            return Instant.now();
-        }
-    }
-
     private String xmlEscape(String value) {
         return value
                 .replace("&", "&amp;")
@@ -341,12 +279,5 @@ public class AquaCoAdapter implements BillerAdapter {
                 .replace(">", "&gt;")
                 .replace("\"", "&quot;")
                 .replace("'", "&apos;");
-    }
-
-    private String trimTrailingSlash(String url) {
-        if (url != null && url.endsWith("/")) {
-            return url.substring(0, url.length() - 1);
-        }
-        return url;
     }
 }

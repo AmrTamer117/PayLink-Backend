@@ -6,9 +6,12 @@ import com.paylink.common.event.BillerResultReceived;
 import com.paylink.common.event.DomainEventPublisher;
 import com.paylink.common.model.BillerResult;
 import com.paylink.integration.adapter.BillerAdapter;
+import com.paylink.integration.dto.BillerInquiryRequest;
+import com.paylink.integration.dto.BillerInquiryResponse;
 import com.paylink.integration.dto.BillerPaymentRequest;
 import com.paylink.integration.dto.BillerPaymentResponse;
 import com.paylink.integration.dto.CallbackAckResponse;
+import com.paylink.integration.dto.SettlementRecord;
 import com.paylink.integration.exception.InvalidCallbackSignatureException;
 import com.paylink.integration.factory.BillerAdapterFactory;
 import com.paylink.integration.model.BillerCallback;
@@ -26,6 +29,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -184,6 +188,65 @@ class BillerGatewayServiceTest {
         assertThat(callbackCaptor.getValue().getProcessingStatus())
                 .isEqualTo(CallbackProcessingStatus.DUPLICATE_IGNORED);
         verify(domainEventPublisher, never()).publish(any(BillerResultReceived.class));
+    }
+
+    @Test
+    void processTopUpNetCallback_MissingSignatureHeader_PersistsInvalidSignatureAndThrows401() {
+        byte[] rawBody = sampleCallbackJson("TUN-EVT-000004", "PAY-TUN-004", "success");
+        stubTopUpNetBiller();
+        when(callbackRepository.save(any(BillerCallback.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThatThrownBy(() -> gatewayService.processTopUpNetCallback(rawBody, null))
+                .isInstanceOf(InvalidCallbackSignatureException.class);
+
+        verify(domainEventPublisher, never()).publish(any(BillerResultReceived.class));
+    }
+
+    @Test
+    void processTopUpNetCallback_DuplicateByPayloadHashWithoutEventId_IgnoredIdempotently() {
+        byte[] rawBody = """
+                {
+                  "reference": "PAY-TUN-NO-EVT",
+                  "billerReference": "TUN-000009",
+                  "amount": "50.00",
+                  "currency": "EGP",
+                  "status": "success"
+                }
+                """.getBytes(StandardCharsets.UTF_8);
+        String signature = hmacSignatureVerifier.computeHmacSha256Hex(rawBody, SHARED_SECRET);
+        stubTopUpNetBiller();
+        when(callbackRepository.existsByBillerIdAndCallbackReferenceAndPayloadHashAndProcessingStatus(
+                eq(TOPUPNET_BILLER_ID), eq("PAY-TUN-NO-EVT"), any(), eq(CallbackProcessingStatus.PROCESSED)
+        )).thenReturn(true);
+        when(callbackRepository.save(any(BillerCallback.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        CallbackAckResponse ack = gatewayService.processTopUpNetCallback(rawBody, signature);
+
+        assertThat(ack.status()).isEqualTo("DUPLICATE_IGNORED");
+        verify(domainEventPublisher, never()).publish(any(BillerResultReceived.class));
+    }
+
+    @Test
+    void gatewayDelegatesInquireQueryStatusAndSettlementParsingViaFactory() {
+        BillerInquiryRequest inquiryReq = new BillerInquiryRequest("AQUACO", Map.of("subscriberNumber", "WTR-1"));
+        BillerInquiryResponse inquiryResp = new BillerInquiryResponse(
+                "AQUACO", "WTR-1", "Hassan", new BigDecimal("200.00"), "EGP", "2026-12", "OPEN", "<xml/>"
+        );
+        BillerPaymentResponse statusResp = new BillerPaymentResponse(
+                "AQUACO", "PAY-AQ-1", "AQC-1", BillerResult.SUCCESS, null, null, "<xml/>", Instant.now()
+        );
+        List<SettlementRecord> records = List.of(new SettlementRecord(
+                "AQUACO", "PAY-AQ-1", "AQC-1", new BigDecimal("200.00"), "EGP", BillerResult.SUCCESS, Instant.now()
+        ));
+
+        when(adapterFactory.getAdapter("AQUACO")).thenReturn(billerAdapter);
+        when(billerAdapter.inquire(inquiryReq)).thenReturn(inquiryResp);
+        when(billerAdapter.queryStatus("PAY-AQ-1")).thenReturn(statusResp);
+        when(billerAdapter.parseSettlementFile("<xml/>")).thenReturn(records);
+
+        assertThat(gatewayService.inquire(inquiryReq)).isEqualTo(inquiryResp);
+        assertThat(gatewayService.queryStatus("AQUACO", "PAY-AQ-1")).isEqualTo(statusResp);
+        assertThat(gatewayService.parseSettlementFile("AQUACO", "<xml/>")).isEqualTo(records);
     }
 
     private void stubTopUpNetBiller() {
