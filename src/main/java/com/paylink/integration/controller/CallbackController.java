@@ -24,6 +24,7 @@ public class CallbackController {
             @RequestBody byte[] rawBody,
             @RequestHeader(value = TOPUPNET_SIGNATURE_HEADER, required = false) String signature
     ) {
-        throw new UnsupportedOperationException("Not implemented yet");
+        CallbackAckResponse response = billerGatewayService.processTopUpNetCallback(rawBody, signature);
+        return ResponseEntity.ok(response);
     }
 }
