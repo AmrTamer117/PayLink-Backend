@@ -10,7 +10,7 @@ import com.paylink.biller.repository.BillerRepository;
 import com.paylink.biller.repository.BillerServiceRepository;
 import com.paylink.common.service.AuditService;
 import com.paylink.fee.model.FeeRule;
-import com.paylink.fee.repository.FeeRuleRepository;
+import com.paylink.biller.repository.FeeRuleRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
