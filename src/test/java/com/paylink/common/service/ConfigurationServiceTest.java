@@ -1,5 +1,6 @@
 package com.paylink.common.service;
 
+import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.Configuration;
 import com.paylink.common.repository.ConfigurationRepository;
@@ -148,6 +149,23 @@ class ConfigurationServiceTest {
         assertThatThrownBy(() -> configurationService.getDecimal(ConfigurationService.TOPUP_MAX_AMOUNT))
                 .isInstanceOf(ResourceNotFoundException.class)
                 .hasMessageContaining(ConfigurationService.TOPUP_MAX_AMOUNT);
+    }
+
+    @Test
+    void getString_BlankKey_ThrowsInvalidRequestException() {
+        assertThatThrownBy(() -> configurationService.getString("   "))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("blank");
+    }
+
+    @Test
+    void getIntList_TrailingComma_ThrowsIllegalStateException() {
+        when(configurationRepository.findByConfigKey(ConfigurationService.UNKNOWN_RETRY_MINUTES))
+                .thenReturn(Optional.of(configOf(ConfigurationService.UNKNOWN_RETRY_MINUTES, "1,5,", "INT_LIST")));
+
+        assertThatThrownBy(() -> configurationService.getIntList(ConfigurationService.UNKNOWN_RETRY_MINUTES))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(ConfigurationService.UNKNOWN_RETRY_MINUTES);
     }
 
     private Configuration configOf(String key, String value, String valueType) {

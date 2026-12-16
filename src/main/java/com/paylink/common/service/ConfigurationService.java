@@ -1,5 +1,6 @@
 package com.paylink.common.service;
 
+import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.Configuration;
 import com.paylink.common.repository.ConfigurationRepository;
@@ -40,16 +41,14 @@ public class ConfigurationService {
     }
 
     public int getInt(String key) {
-        String raw = getString(key);
-        try {
-            return Integer.parseInt(raw);
-        } catch (NumberFormatException ex) {
-            throw new IllegalStateException("Invalid integer value for configuration key '" + key + "': " + raw, ex);
-        }
+        return parseInt(key, getString(key));
     }
 
     public String getString(String key) {
-        Configuration config = configurationRepository.findByConfigKey(key)
+        if (key == null || key.isBlank()) {
+            throw new InvalidRequestException("Configuration key must not be blank");
+        }
+        Configuration config = configurationRepository.findByConfigKey(key.trim())
                 .orElseThrow(() -> new ResourceNotFoundException("Configuration key not found: " + key));
         if (config.getValue() == null || config.getValue().trim().isEmpty()) {
             throw new IllegalStateException("Configuration key '" + key + "' has a blank value");
@@ -59,24 +58,23 @@ public class ConfigurationService {
 
     public List<Integer> getIntList(String key) {
         String raw = getString(key);
-        String[] parts = raw.split(",");
+        String[] parts = raw.split(",", -1);
         List<Integer> values = new ArrayList<>(parts.length);
         for (String part : parts) {
             String trimmed = part.trim();
             if (trimmed.isEmpty()) {
-                throw new IllegalStateException(
-                        "Invalid integer list for configuration key '" + key + "': " + raw
-                );
+                throw new IllegalStateException("Invalid integer list for configuration key '" + key + "': " + raw);
             }
-            try {
-                values.add(Integer.parseInt(trimmed));
-            } catch (NumberFormatException ex) {
-                throw new IllegalStateException(
-                        "Invalid integer element '" + trimmed + "' for configuration key '" + key + "'",
-                        ex
-                );
-            }
+            values.add(parseInt(key, trimmed));
         }
         return List.copyOf(values);
+    }
+
+    private int parseInt(String key, String raw) {
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException ex) {
+            throw new IllegalStateException("Invalid integer value for configuration key '" + key + "': " + raw, ex);
+        }
     }
 }

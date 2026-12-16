@@ -1,19 +1,14 @@
 package com.paylink.common.exception;
 
-public class BusinessConflictException extends RuntimeException {
+import org.springframework.http.HttpStatus;
 
-    private final String errorCode;
+public class BusinessConflictException extends PayLinkException {
 
     public BusinessConflictException(String message) {
         this("BUSINESS_CONFLICT", message);
     }
 
     public BusinessConflictException(String errorCode, String message) {
-        super(message);
-        this.errorCode = errorCode;
-    }
-
-    public String getErrorCode() {
-        return errorCode;
+        super(HttpStatus.CONFLICT.value(), errorCode, message);
     }
 }

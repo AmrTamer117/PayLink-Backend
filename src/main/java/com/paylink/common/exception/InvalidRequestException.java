@@ -1,8 +1,10 @@
 package com.paylink.common.exception;
 
-public class InvalidRequestException extends RuntimeException {
+import org.springframework.http.HttpStatus;
+
+public class InvalidRequestException extends PayLinkException {
 
     public InvalidRequestException(String message) {
-        super(message);
+        super(HttpStatus.BAD_REQUEST.value(), "INVALID_REQUEST", message);
     }
 }

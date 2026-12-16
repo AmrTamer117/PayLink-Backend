@@ -1,11 +1,15 @@
 package com.paylink.common.exception;
 
 import com.paylink.authentication.exception.DuplicateAccountException;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.ConstraintViolationException;
+import jakarta.validation.Path;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Positive;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.BadCredentialsException;
@@ -18,6 +22,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
+import java.util.Set;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -177,6 +182,24 @@ class GlobalExceptionHandlerTest {
     }
 
     @Test
+    void constraintViolationException_Returns400WithDetails() throws Exception {
+        mockMvc.perform(get("/test/constraint-violation"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.errorCode").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details.pageSize").value("must be at most 100"));
+    }
+
+    @Test
+    void businessConflictException_DefaultCode_Returns409() throws Exception {
+        mockMvc.perform(get("/test/business-conflict-default"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.errorCode").value("BUSINESS_CONFLICT"))
+                .andExpect(jsonPath("$.message").value("Account is already blocked"));
+    }
+
+    @Test
     void unexpectedException_Returns500WithoutLeakingInternals() throws Exception {
         mockMvc.perform(get("/test/unexpected"))
                 .andExpect(status().isInternalServerError())
@@ -261,6 +284,21 @@ class GlobalExceptionHandlerTest {
         @GetMapping("/biller-timeout")
         void billerTimeout() {
             throw BillerIntegrationException.timeout("ElectroCo timed out after 10 seconds");
+        }
+
+        @GetMapping("/constraint-violation")
+        void constraintViolation() {
+            ConstraintViolation<?> violation = Mockito.mock(ConstraintViolation.class);
+            Path path = Mockito.mock(Path.class);
+            Mockito.when(path.toString()).thenReturn("pageSize");
+            Mockito.when(violation.getPropertyPath()).thenReturn(path);
+            Mockito.when(violation.getMessage()).thenReturn("must be at most 100");
+            throw new ConstraintViolationException(Set.of(violation));
+        }
+
+        @GetMapping("/business-conflict-default")
+        void businessConflictDefault() {
+            throw new BusinessConflictException("Account is already blocked");
         }
 
         @GetMapping("/unexpected")

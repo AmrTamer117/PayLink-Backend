@@ -1,8 +1,10 @@
 package com.paylink.common.exception;
 
-public class LedgerImmutableException extends RuntimeException {
+import org.springframework.http.HttpStatus;
+
+public class LedgerImmutableException extends PayLinkException {
 
     public LedgerImmutableException(String message) {
-        super(message);
+        super(HttpStatus.METHOD_NOT_ALLOWED.value(), "LEDGER_IMMUTABLE", message);
     }
 }
