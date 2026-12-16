@@ -7,6 +7,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
+/**
+ * Listens for normalized {@link BillerResultReceived} domain events emitted by the Integration
+ * module (e.g., signed TopUpNet webhooks) and delegates resolution to
+ * {@link PaymentService#resolveFromCallbackOrRecon}.
+ */
 @Slf4j
 @Component
 @RequiredArgsConstructor

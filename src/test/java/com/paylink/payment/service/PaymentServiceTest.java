@@ -800,6 +800,348 @@ class PaymentServiceTest {
         assertThat(result.get(0).reference()).isEqualTo("PAY-DAY-1");
     }
 
+    @Test
+    void createInquiry_ServiceBelongsToDifferentBiller_ThrowsInvalidRequest() {
+        Biller electroCo = billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC);
+        Biller aquaCo = billerOf(AQUACO_ID, "AQUACO", "AquaCo", ProcessingMode.SYNC);
+        BillerService aquaService = serviceOf(AQUACO_SERVICE_ID, aquaCo, "Water Bill");
+
+        when(catalogService.getActiveBiller(ELECTROCO_ID)).thenReturn(electroCo);
+        when(catalogService.getActiveService(AQUACO_SERVICE_ID)).thenReturn(aquaService);
+
+        assertThatThrownBy(() -> paymentService.createInquiry(
+                CUSTOMER_ID,
+                new CreateInquiryRequest(ELECTROCO_ID, AQUACO_SERVICE_ID, Map.of("meterNumber", "10000001"), null)
+        )).isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("does not belong to biller");
+        verify(billerGatewayService, never()).inquire(any());
+    }
+
+    @Test
+    void createInquiry_TopUpNetMissingAmount_ThrowsInvalidRequest() {
+        Biller topUpNet = billerOf(TOPUPNET_ID, "TOPUPNET", "TopUpNet", ProcessingMode.ASYNC_CALLBACK);
+        BillerService topUpService = serviceOf(TOPUPNET_SERVICE_ID, topUpNet, "Mobile Recharge");
+
+        when(catalogService.getActiveBiller(TOPUPNET_ID)).thenReturn(topUpNet);
+        when(catalogService.getActiveService(TOPUPNET_SERVICE_ID)).thenReturn(topUpService);
+        when(billerGatewayService.inquire(any(BillerInquiryRequest.class))).thenReturn(
+                new BillerInquiryResponse("TOPUPNET", "01012345678", null, null, "EGP", null, "READY", "{}")
+        );
+
+        assertThatThrownBy(() -> paymentService.createInquiry(
+                CUSTOMER_ID,
+                new CreateInquiryRequest(TOPUPNET_ID, TOPUPNET_SERVICE_ID, Map.of("mobileNumber", "01012345678"), null)
+        )).isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("positive amount is required");
+    }
+
+    @Test
+    void createInquiry_PostpaidZeroDueAmount_ThrowsInvalidRequest() {
+        Biller electroCo = billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC);
+        BillerService service = serviceOf(ELECTROCO_SERVICE_ID, electroCo, "Electricity Bill");
+
+        when(catalogService.getActiveBiller(ELECTROCO_ID)).thenReturn(electroCo);
+        when(catalogService.getActiveService(ELECTROCO_SERVICE_ID)).thenReturn(service);
+        when(billerGatewayService.inquire(any(BillerInquiryRequest.class))).thenReturn(
+                new BillerInquiryResponse(
+                        "ELECTROCO", "10000001", "Paid Customer", BigDecimal.ZERO, "EGP", "2026-12", "PAID", "{}"
+                )
+        );
+
+        assertThatThrownBy(() -> paymentService.createInquiry(
+                CUSTOMER_ID,
+                new CreateInquiryRequest(ELECTROCO_ID, ELECTROCO_SERVICE_ID, Map.of("meterNumber", "10000001"), null)
+        )).isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("No payable balance due");
+    }
+
+    @Test
+    void createInquiry_PostpaidMismatchedRequestedAmount_ThrowsInvalidRequest() {
+        Biller electroCo = billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC);
+        BillerService service = serviceOf(ELECTROCO_SERVICE_ID, electroCo, "Electricity Bill");
+
+        when(catalogService.getActiveBiller(ELECTROCO_ID)).thenReturn(electroCo);
+        when(catalogService.getActiveService(ELECTROCO_SERVICE_ID)).thenReturn(service);
+        when(billerGatewayService.inquire(any(BillerInquiryRequest.class))).thenReturn(
+                new BillerInquiryResponse(
+                        "ELECTROCO", "10000001", "Ahmed", new BigDecimal("250.00"), "EGP", "2026-12", "UNPAID", "{}"
+                )
+        );
+
+        assertThatThrownBy(() -> paymentService.createInquiry(
+                CUSTOMER_ID,
+                new CreateInquiryRequest(
+                        ELECTROCO_ID, ELECTROCO_SERVICE_ID, Map.of("meterNumber", "10000001"), new BigDecimal("100.00")
+                )
+        )).isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("match exact billed amount");
+    }
+
+    @Test
+    void getInquiry_Owner_ReturnsQuote() {
+        Biller electroCo = billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC);
+        BillerService service = serviceOf(ELECTROCO_SERVICE_ID, electroCo, "Electricity Bill");
+        BillInquiry inquiry = inquiryOf(
+                55L, CUSTOMER_ID, ELECTROCO_ID, ELECTROCO_SERVICE_ID,
+                new BigDecimal("150.00"), new BigDecimal("2.50"), NOW.plusSeconds(300)
+        );
+        when(billInquiryRepository.findById(55L)).thenReturn(Optional.of(inquiry));
+        when(billerRepository.findById(ELECTROCO_ID)).thenReturn(Optional.of(electroCo));
+        when(billerServiceRepository.findById(ELECTROCO_SERVICE_ID)).thenReturn(Optional.of(service));
+
+        BillInquiryResponse resp = paymentService.getInquiry(CUSTOMER_ID, 55L);
+
+        assertThat(resp.inquiryId()).isEqualTo(55L);
+        assertThat(resp.billerCode()).isEqualTo("ELECTROCO");
+        assertThat(resp.billAmount()).isEqualByComparingTo("150.00");
+        assertThat(resp.serviceFee()).isEqualByComparingTo("2.50");
+        assertThat(resp.totalAmount()).isEqualByComparingTo("152.50");
+    }
+
+    @Test
+    void getInquiry_NotFound_Throws404() {
+        when(billInquiryRepository.findById(999L)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> paymentService.getInquiry(CUSTOMER_ID, 999L))
+                .isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    @Test
+    void pay_AboveSinglePaymentMax_TransitionsRejectedWithZeroFundsHeld() {
+        Biller electroCo = billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC);
+        BillerService service = serviceOf(ELECTROCO_SERVICE_ID, electroCo, "Electricity Bill");
+        BillInquiry inquiry = inquiryOf(
+                60L, CUSTOMER_ID, ELECTROCO_ID, ELECTROCO_SERVICE_ID,
+                new BigDecimal("9999.00"), new BigDecimal("1.01"), NOW.plusSeconds(200)
+        ); // total = 10000.01 > 10000.00 max
+        stubPayPrerequisites(electroCo, service, inquiry, VerificationLevel.VERIFIED, BigDecimal.ZERO);
+
+        List<PaymentTransition> transitions = new ArrayList<>();
+        when(paymentTransitionRepository.save(any(PaymentTransition.class))).thenAnswer(inv -> {
+            PaymentTransition t = inv.getArgument(0);
+            transitions.add(t);
+            return t;
+        });
+
+        assertThatThrownBy(() -> paymentService.pay(CUSTOMER_ID, "idem-above-max", new CreatePaymentRequest(60L, null)))
+                .isInstanceOf(PaymentLimitExceededException.class)
+                .hasMessageContaining("10000.00");
+
+        verify(walletService, never()).holdFunds(any(), any(), any(), any(), any());
+        verify(billerGatewayService, never()).pay(any());
+        assertThat(transitions).extracting(PaymentTransition::getToState)
+                .containsExactly(PaymentStatus.REJECTED);
+    }
+
+    @Test
+    void pay_AtExactInclusiveSingleMinAndDailyLimitBounds_Succeeds() {
+        Biller electroCo = billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC);
+        BillerService service = serviceOf(ELECTROCO_SERVICE_ID, electroCo, "Electricity Bill");
+        BillInquiry inquiry = inquiryOf(
+                61L, CUSTOMER_ID, ELECTROCO_ID, ELECTROCO_SERVICE_ID,
+                new BigDecimal("4.00"), new BigDecimal("1.00"), NOW.plusSeconds(200)
+        ); // total = 5.00 exact min; used today = 4995.00 -> total today = 5000.00 exact Basic limit
+        stubPayPrerequisites(electroCo, service, inquiry, VerificationLevel.BASIC, new BigDecimal("4995.00"));
+
+        when(billerGatewayService.pay(any(BillerPaymentRequest.class))).thenAnswer(inv -> {
+            BillerPaymentRequest req = inv.getArgument(0);
+            return new BillerPaymentResponse(
+                    "ELECTROCO", req.paymentReference(), "EC-BOUND",
+                    BillerResult.SUCCESS, null, null, "{\"status\":\"paid\"}", NOW
+            );
+        });
+
+        PaymentResponse resp = paymentService.pay(CUSTOMER_ID, "idem-exact-bound", new CreatePaymentRequest(61L, null));
+
+        assertThat(resp.state()).isEqualTo(PaymentStatus.COMPLETED);
+        verify(walletService, times(1)).holdFunds(any(), any(), eq(CUSTOMER_ID), eq(new BigDecimal("5.00")), any());
+        verify(walletService, times(1)).captureHold(
+                any(), any(), eq(CUSTOMER_ID), eq(new BigDecimal("5.00")), eq(new BigDecimal("1.00")), any()
+        );
+    }
+
+    @Test
+    void pay_BlockedCustomer_ThrowsAccessDeniedWithoutHoldingFunds() {
+        Biller electroCo = billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC);
+        BillerService service = serviceOf(ELECTROCO_SERVICE_ID, electroCo, "Electricity Bill");
+        BillInquiry inquiry = inquiryOf(
+                62L, CUSTOMER_ID, ELECTROCO_ID, ELECTROCO_SERVICE_ID,
+                new BigDecimal("100.00"), new BigDecimal("2.50"), NOW.plusSeconds(200)
+        );
+        when(idempotencyRecordRepository.findByCustomerIdAndIdempotencyKey(CUSTOMER_ID, "idem-blocked"))
+                .thenReturn(Optional.empty());
+        when(billInquiryRepository.findById(62L)).thenReturn(Optional.of(inquiry));
+        when(catalogService.getActiveBiller(ELECTROCO_ID)).thenReturn(electroCo);
+        when(catalogService.getActiveService(ELECTROCO_SERVICE_ID)).thenReturn(service);
+        when(walletService.getCustomerProfile(CUSTOMER_ID)).thenReturn(new CustomerProfileDto(
+                CUSTOMER_ID, WALLET_ID, "Blocked User", "01012345678", "blocked@example.com",
+                PreferredLanguage.EN, AccountStatus.BLOCKED, VerificationLevel.BASIC, true, null
+        ));
+
+        assertThatThrownBy(() -> paymentService.pay(CUSTOMER_ID, "idem-blocked", new CreatePaymentRequest(62L, null)))
+                .isInstanceOf(AccessDeniedException.class)
+                .hasMessageContaining("blocked");
+        verify(walletService, never()).holdFunds(any(), any(), any(), any(), any());
+        verify(billerGatewayService, never()).pay(any());
+    }
+
+    @Test
+    void pay_CrossCustomerInquiry_ThrowsAccessDenied() {
+        BillInquiry otherInquiry = inquiryOf(
+                63L, OTHER_CUSTOMER_ID, ELECTROCO_ID, ELECTROCO_SERVICE_ID,
+                new BigDecimal("100.00"), new BigDecimal("2.50"), NOW.plusSeconds(200)
+        );
+        when(idempotencyRecordRepository.findByCustomerIdAndIdempotencyKey(CUSTOMER_ID, "idem-cross"))
+                .thenReturn(Optional.empty());
+        when(billInquiryRepository.findById(63L)).thenReturn(Optional.of(otherInquiry));
+
+        assertThatThrownBy(() -> paymentService.pay(CUSTOMER_ID, "idem-cross", new CreatePaymentRequest(63L, null)))
+                .isInstanceOf(AccessDeniedException.class);
+        verify(walletService, never()).holdFunds(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void pay_ReplayPreviouslyRejectedLimitKey_ReplaysLimitExceptionWithZeroNewPayments() {
+        Biller electroCo = billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC);
+        BillerService service = serviceOf(ELECTROCO_SERVICE_ID, electroCo, "Electricity Bill");
+        BillInquiry inquiry = inquiryOf(
+                64L, CUSTOMER_ID, ELECTROCO_ID, ELECTROCO_SERVICE_ID,
+                new BigDecimal("2.00"), new BigDecimal("1.00"), NOW.plusSeconds(200)
+        ); // total = 3.00 < 5.00 min
+        stubPayPrerequisitesWithoutIdempotency(electroCo, service, inquiry, VerificationLevel.BASIC, BigDecimal.ZERO);
+
+        List<IdempotencyRecord> storedRecords = new ArrayList<>();
+        when(idempotencyRecordRepository.findByCustomerIdAndIdempotencyKey(CUSTOMER_ID, "idem-rej-replay"))
+                .thenAnswer(inv -> storedRecords.stream().findFirst());
+        when(idempotencyRecordRepository.save(any(IdempotencyRecord.class))).thenAnswer(inv -> {
+            IdempotencyRecord rec = inv.getArgument(0);
+            if (rec.getId() == null) {
+                rec.setId(idSeq.incrementAndGet());
+            }
+            storedRecords.removeIf(r -> r.getId().equals(rec.getId()));
+            storedRecords.add(rec);
+            return rec;
+        });
+
+        assertThatThrownBy(() -> paymentService.pay(
+                CUSTOMER_ID, "idem-rej-replay", new CreatePaymentRequest(64L, null)
+        )).isInstanceOf(PaymentLimitExceededException.class);
+
+        // Second call with identical key + payload must replay 422 without saving another Payment
+        assertThatThrownBy(() -> paymentService.pay(
+                CUSTOMER_ID, "idem-rej-replay", new CreatePaymentRequest(64L, null)
+        )).isInstanceOf(PaymentLimitExceededException.class);
+
+        verify(paymentRepository, times(2)).save(any(Payment.class)); // 1 initial + 1 REJECTED transition only
+        verify(walletService, never()).holdFunds(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void pay_IdempotencyKeyExceeds100Chars_ThrowsInvalidRequest() {
+        String tooLongKey = "k".repeat(101);
+        assertThatThrownBy(() -> paymentService.pay(CUSTOMER_ID, tooLongKey, new CreatePaymentRequest(1L, null)))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("100");
+    }
+
+    @Test
+    void resolveFromCallbackOrRecon_ConcurrentCallbackAndReconciliation_CapturesExactlyOnce() throws Exception {
+        Payment pending = Payment.builder()
+                .id(777L)
+                .reference("PAY-RACE-1")
+                .customerId(CUSTOMER_ID)
+                .fundingWalletId(WALLET_ID)
+                .billerId(TOPUPNET_ID)
+                .serviceId(TOPUPNET_SERVICE_ID)
+                .inputValues(Map.of("mobileNumber", "01012345678"))
+                .billAmount(new BigDecimal("50.00"))
+                .serviceFee(new BigDecimal("1.00"))
+                .totalAmount(new BigDecimal("51.00"))
+                .state(PaymentStatus.SENT_TO_BILLER)
+                .createdAt(NOW)
+                .build();
+        Biller topUpNet = billerOf(TOPUPNET_ID, "TOPUPNET", "TopUpNet", ProcessingMode.ASYNC_CALLBACK);
+
+        when(paymentRepository.findByReference("PAY-RACE-1")).thenReturn(Optional.of(pending));
+        when(walletService.getCustomerProfile(CUSTOMER_ID)).thenReturn(profileOf(VerificationLevel.BASIC));
+        when(billerRepository.findById(TOPUPNET_ID)).thenReturn(Optional.of(topUpNet));
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        CountDownLatch ready = new CountDownLatch(4);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<PaymentResponse>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < 4; i++) {
+                final int idx = i;
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    start.await(5, TimeUnit.SECONDS);
+                    return paymentService.resolveFromCallbackOrRecon(
+                            "PAY-RACE-1", BillerResult.SUCCESS, "Concurrent confirmation #" + idx
+                    );
+                }));
+            }
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            for (Future<PaymentResponse> f : futures) {
+                assertThat(f.get(10, TimeUnit.SECONDS).state()).isEqualTo(PaymentStatus.COMPLETED);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        verify(walletService, times(1)).captureHold(
+                eq(WALLET_ID), eq(777L), eq(CUSTOMER_ID),
+                eq(new BigDecimal("51.00")), eq(new BigDecimal("1.00")), anyString()
+        );
+        verify(domainEventPublisher, times(1)).publish(any(PaymentCompletedEvent.class));
+    }
+
+    @Test
+    void pay_FastAsyncCallbackCompletesBeforeDispatchReturns_DoesNotOverwriteTerminalState() {
+        Biller topUpNet = billerOf(TOPUPNET_ID, "TOPUPNET", "TopUpNet", ProcessingMode.ASYNC_CALLBACK);
+        BillerService service = serviceOf(TOPUPNET_SERVICE_ID, topUpNet, "Mobile Recharge");
+        BillInquiry inquiry = inquiryOf(
+                65L, CUSTOMER_ID, TOPUPNET_ID, TOPUPNET_SERVICE_ID,
+                new BigDecimal("50.00"), new BigDecimal("1.00"), NOW.plusSeconds(200)
+        );
+        stubPayPrerequisites(topUpNet, service, inquiry, VerificationLevel.BASIC, BigDecimal.ZERO);
+
+        // Simulate webhook callback already updating Payment to COMPLETED in DB before billerGatewayService.pay returns
+        when(billerGatewayService.pay(any(BillerPaymentRequest.class))).thenAnswer(inv -> {
+            BillerPaymentRequest req = inv.getArgument(0);
+            Payment alreadyCompleted = Payment.builder()
+                    .id(1001L)
+                    .reference(req.paymentReference())
+                    .inquiryId(65L)
+                    .customerId(CUSTOMER_ID)
+                    .fundingWalletId(WALLET_ID)
+                    .billerId(TOPUPNET_ID)
+                    .serviceId(TOPUPNET_SERVICE_ID)
+                    .inputValues(Map.of("mobileNumber", "01012345678"))
+                    .billAmount(new BigDecimal("50.00"))
+                    .serviceFee(new BigDecimal("1.00"))
+                    .totalAmount(new BigDecimal("51.00"))
+                    .state(PaymentStatus.COMPLETED)
+                    .billerReference("TUN-FAST-CB")
+                    .createdAt(NOW)
+                    .completedAt(NOW)
+                    .build();
+            when(paymentRepository.findById(anyLong())).thenReturn(Optional.of(alreadyCompleted));
+            return new BillerPaymentResponse(
+                    "TOPUPNET", req.paymentReference(), "TUN-FAST-CB",
+                    BillerResult.ACCEPTED, null, null, "{\"status\":\"accepted\"}", NOW
+            );
+        });
+
+        PaymentResponse resp = paymentService.pay(CUSTOMER_ID, "idem-fast-cb", new CreatePaymentRequest(65L, null));
+
+        assertThat(resp.state()).isEqualTo(PaymentStatus.COMPLETED);
+        verify(walletService, never()).captureHold(any(), any(), any(), any(), any(), any());
+        verify(walletService, never()).releaseHold(any(), any(), any(), any(), any());
+    }
+
     private void stubPayPrerequisites(
             Biller biller,
             BillerService service,

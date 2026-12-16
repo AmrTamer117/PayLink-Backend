@@ -82,6 +82,9 @@ public class PaymentService {
 
     private static final int MONEY_SCALE = 2;
     private static final int MAX_PAGE_SIZE = 100;
+    private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 100;
+    private static final int MAX_BILLER_REF_LENGTH = 100;
+    private static final int MAX_FAILURE_REASON_LENGTH = 500;
     private static final int LOCK_STRIPES = 64;
     private static final ZoneId CAIRO_ZONE = ZoneId.of("Africa/Cairo");
     private static final String REJECTED_LIMIT_PREFIX = "REJECTED_LIMIT:";
@@ -187,66 +190,34 @@ public class PaymentService {
         this.transactionManager = transactionManager;
     }
 
-    @Transactional
+    /**
+     * Creates a bill inquiry quote (FR-8): validates active biller/service and dynamic input fields,
+     * queries the biller (or validates customer-entered prepaid amount), computes the PayLink service
+     * fee, and persists a quote locked for {@code INQUIRY_TTL_MINUTES}. External biller I/O executes
+     * outside open DB transactions so connections are never held across network timeouts.
+     */
     public BillInquiryResponse createInquiry(Long customerId, CreateInquiryRequest request) {
         if (request == null) {
             throw new InvalidRequestException("Inquiry request is required");
         }
-        Biller biller = catalogService.getActiveBiller(request.billerId());
-        BillerService service = catalogService.getActiveService(request.serviceId());
-        if (service.getBiller() == null || !service.getBiller().getId().equals(biller.getId())) {
-            throw new InvalidRequestException("Service " + service.getId()
-                    + " does not belong to biller " + biller.getId());
-        }
-
         Map<String, Object> safeInputs = request.inputValues() != null
                 ? new LinkedHashMap<>(request.inputValues())
                 : new LinkedHashMap<>();
-        catalogService.validateInputValues(service, safeInputs);
+
+        ValidatedInquiryContext ctx = executeInTransaction(() ->
+                validateInquiryCatalogContext(request, safeInputs));
 
         BillerInquiryResponse billerInquiry = billerGatewayService.inquire(
-                new BillerInquiryRequest(biller.getCode(), safeInputs)
+                new BillerInquiryRequest(ctx.billerCode(), safeInputs)
         );
 
-        BigDecimal billAmount = resolveInquiryAmount(billerInquiry, request.amount(), service);
-        BigDecimal serviceFee = feeService.calculateFee(biller.getId(), service.getId(), billAmount)
-                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-        BigDecimal totalAmount = billAmount.add(serviceFee).setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-
-        int ttlMinutes = configurationService.getInt(ConfigurationService.INQUIRY_TTL_MINUTES);
-        Instant now = clock.instant();
-        Instant expiresAt = now.plus(Duration.ofMinutes(Math.max(ttlMinutes, 1)));
-
-        BillInquiry saved = billInquiryRepository.save(BillInquiry.builder()
-                .customerId(customerId)
-                .billerId(biller.getId())
-                .serviceId(service.getId())
-                .inputValues(safeInputs)
-                .billAmount(billAmount)
-                .serviceFee(serviceFee)
-                .totalAmount(totalAmount)
-                .createdAt(now)
-                .expiresAt(expiresAt)
-                .build());
-
-        return new BillInquiryResponse(
-                saved.getId(),
-                biller.getId(),
-                biller.getCode(),
-                biller.getName(),
-                service.getId(),
-                service.getName(),
-                saved.getInputValues(),
-                billerInquiry != null ? billerInquiry.customerName() : null,
-                saved.getBillAmount(),
-                saved.getServiceFee(),
-                saved.getTotalAmount(),
-                "EGP",
-                saved.getCreatedAt(),
-                saved.getExpiresAt()
-        );
+        return executeInTransaction(() ->
+                persistBillInquiry(customerId, ctx, safeInputs, billerInquiry, request.amount()));
     }
 
+    /**
+     * Retrieves a previously created {@link BillInquiry} owned by the authenticated customer.
+     */
     @Transactional(readOnly = true)
     public BillInquiryResponse getInquiry(Long customerId, Long inquiryId) {
         BillInquiry inquiry = billInquiryRepository.findById(inquiryId)
@@ -275,14 +246,30 @@ public class PaymentService {
         );
     }
 
+    /**
+     * Executes an idempotent bill payment (FR-9, FR-10, FR-12, FR-18).
+     * <ol>
+     *   <li>Checks {@code (customerId, idempotencyKey)} for replay or payload-mismatch 409 Conflict.</li>
+     *   <li>Validates inquiry ownership, TTL, full bill amount (OQ-21), account status, mandatory FR-18
+     *       single &amp; Cairo-midnight daily limits, and holds funds in the customer wallet.</li>
+     *   <li>Dispatches the payment to {@link BillerGatewayService#pay} outside an open DB transaction.</li>
+     *   <li>Reloads managed entities under a per-reference lock to apply {@code SUCCESS}, {@code FAILED},
+     *       {@code TIMEOUT} ({@code UNKNOWN} + retry schedule), or {@code ACCEPTED} (async callback).</li>
+     * </ol>
+     */
     public PaymentResponse pay(Long customerId, String idempotencyKey, CreatePaymentRequest request) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             throw new InvalidRequestException("Idempotency-Key header is required");
         }
+        String trimmedKey = idempotencyKey.trim();
+        if (trimmedKey.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            throw new InvalidRequestException(
+                    "Idempotency-Key must not exceed " + MAX_IDEMPOTENCY_KEY_LENGTH + " characters"
+            );
+        }
         if (request == null || request.inquiryId() == null) {
             throw new InvalidRequestException("inquiryId is required");
         }
-        String trimmedKey = idempotencyKey.trim();
         String payloadHash = computePaymentPayloadHash(request);
 
         Object stripeLock = resolveLock(idempotencyLockStripes, customerId + ":" + trimmedKey);
@@ -312,12 +299,18 @@ public class PaymentService {
                     prepared.payment().getInputValues()
             ));
 
-            // Phase 3: Apply normalized biller outcome, ledger capture/release, events, and idempotency snapshot
-            return executeInTransaction(() ->
-                    finalizeBillerDispatch(prepared, billerResponse));
+            // Phase 3: Synchronize on payment reference so an ultra-fast async callback cannot race dispatch
+            Object refLock = resolveLock(resolutionLockStripes, prepared.payment().getReference());
+            synchronized (refLock) {
+                return executeInTransaction(() ->
+                        finalizeBillerDispatch(prepared, billerResponse));
+            }
         }
     }
 
+    /**
+     * Returns a reverse-chronological paginated list of payments belonging to {@code customerId}.
+     */
     @Transactional(readOnly = true)
     public PagedPaymentResponse getCustomerPayments(Long customerId, int page, int size) {
         if (page < 0) {
@@ -345,6 +338,11 @@ public class PaymentService {
         );
     }
 
+    /**
+     * Support &amp; Admin payment audit lookup by reference (FR-20): returns payment summary,
+     * chronological {@link com.paylink.payment.model.PaymentTransition} timeline with sanitized
+     * biller responses (OQ-40), and all linked immutable {@link com.paylink.wallet.model.LedgerEntry} rows.
+     */
     @Transactional(readOnly = true)
     public SupportPaymentDetailResponse getSupportPaymentDetails(String reference) {
         if (reference == null || reference.isBlank()) {
@@ -371,10 +369,18 @@ public class PaymentService {
         );
     }
 
+    /**
+     * Cross-module hook for Integration callbacks, Unknown retry commands, and nightly Reconciliation
+     * to resolve a pending {@code SENT_TO_BILLER} or {@code UNKNOWN} payment exactly once.
+     */
     public PaymentResponse resolveFromCallbackOrRecon(String paymentRef, BillerResult result, String reason) {
         return resolveFromCallbackOrRecon(paymentRef, result, reason, null, null);
     }
 
+    /**
+     * Detailed overload of {@link #resolveFromCallbackOrRecon(String, BillerResult, String)} preserving
+     * biller reference and sanitized raw biller payload on the audit transition.
+     */
     public PaymentResponse resolveFromCallbackOrRecon(
             String paymentRef,
             BillerResult result,
@@ -385,22 +391,23 @@ public class PaymentService {
         if (paymentRef == null || paymentRef.isBlank()) {
             throw new InvalidRequestException("Payment reference is required");
         }
-        Object stripeLock = resolveLock(resolutionLockStripes, paymentRef.trim());
+        String trimmedRef = paymentRef.trim();
+        Object stripeLock = resolveLock(resolutionLockStripes, trimmedRef);
         synchronized (stripeLock) {
             return executeInTransaction(() -> {
-                Payment payment = paymentRepository.findByReference(paymentRef.trim())
+                Payment payment = paymentRepository.findByReference(trimmedRef)
                         .orElseThrow(() -> new ResourceNotFoundException("Payment not found: " + paymentRef));
 
                 if (payment.getState().isTerminal()) {
                     log.warn("Ignoring late/conflicting result ({}) for already-terminal payment ref={} state={}",
-                            result, paymentRef, payment.getState());
+                            result, trimmedRef, payment.getState());
                     return PaymentResponse.from(payment);
                 }
 
                 if (payment.getState() != PaymentStatus.SENT_TO_BILLER
                         && payment.getState() != PaymentStatus.UNKNOWN) {
                     log.warn("Ignoring biller result ({}) for payment ref={} in non-resolvable state={}",
-                            result, paymentRef, payment.getState());
+                            result, trimmedRef, payment.getState());
                     return PaymentResponse.from(payment);
                 }
 
@@ -415,27 +422,31 @@ public class PaymentService {
                 String maskedRaw = SensitiveDataMasker.mask(sanitizedRawResponse);
 
                 if (billerReference != null && !billerReference.isBlank()) {
-                    payment.setBillerReference(billerReference);
+                    payment.setBillerReference(truncate(billerReference, MAX_BILLER_REF_LENGTH));
                 }
                 if (maskedRaw != null) {
                     payment.setLastBillerResponse(maskedRaw);
                 }
 
                 if (result == BillerResult.SUCCESS) {
-                    completePayment(payment, profile, billerName,
+                    payment = completePayment(payment, profile, billerName,
                             (reason != null && !reason.isBlank()) ? reason : "Payment confirmed asynchronously",
                             maskedRaw);
                 } else if (result == BillerResult.FAILED) {
                     String failReason = (reason != null && !reason.isBlank())
                             ? reason
                             : "Payment failed at biller";
-                    failAndRefundPayment(payment, profile, billerName, failReason, maskedRaw);
+                    payment = failAndRefundPayment(payment, profile, billerName, failReason, maskedRaw);
                 }
                 return PaymentResponse.from(payment);
             });
         }
     }
 
+    /**
+     * Cross-module hook for Reconciliation &amp; reporting: returns all payments created for a biller
+     * on the specified {@code Africa/Cairo} business date.
+     */
     @Transactional(readOnly = true)
     public List<PaymentResponse> findPaymentsForDate(Long billerId, LocalDate date) {
         if (billerId == null || date == null) {
@@ -446,6 +457,76 @@ public class PaymentService {
         return paymentRepository.findByBillerIdAndCreatedAtRange(billerId, from, to).stream()
                 .map(PaymentResponse::from)
                 .toList();
+    }
+
+    private ValidatedInquiryContext validateInquiryCatalogContext(
+            CreateInquiryRequest request,
+            Map<String, Object> safeInputs
+    ) {
+        Biller biller = catalogService.getActiveBiller(request.billerId());
+        BillerService service = catalogService.getActiveService(request.serviceId());
+        if (service.getBiller() == null || !service.getBiller().getId().equals(biller.getId())) {
+            throw new InvalidRequestException("Service " + service.getId()
+                    + " does not belong to biller " + biller.getId());
+        }
+        catalogService.validateInputValues(service, safeInputs);
+        return new ValidatedInquiryContext(
+                biller.getId(),
+                biller.getCode(),
+                biller.getName(),
+                service.getId(),
+                service.getName(),
+                service.getMinAmount(),
+                service.getMaxAmount()
+        );
+    }
+
+    private BillInquiryResponse persistBillInquiry(
+            Long customerId,
+            ValidatedInquiryContext ctx,
+            Map<String, Object> safeInputs,
+            BillerInquiryResponse billerInquiry,
+            BigDecimal requestedAmount
+    ) {
+        BigDecimal billAmount = resolveInquiryAmount(
+                billerInquiry, requestedAmount, ctx.minAmount(), ctx.maxAmount()
+        );
+        BigDecimal serviceFee = feeService.calculateFee(ctx.billerId(), ctx.serviceId(), billAmount)
+                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+        BigDecimal totalAmount = billAmount.add(serviceFee).setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+
+        int ttlMinutes = configurationService.getInt(ConfigurationService.INQUIRY_TTL_MINUTES);
+        Instant now = clock.instant();
+        Instant expiresAt = now.plus(Duration.ofMinutes(Math.max(ttlMinutes, 1)));
+
+        BillInquiry saved = billInquiryRepository.save(BillInquiry.builder()
+                .customerId(customerId)
+                .billerId(ctx.billerId())
+                .serviceId(ctx.serviceId())
+                .inputValues(safeInputs)
+                .billAmount(billAmount)
+                .serviceFee(serviceFee)
+                .totalAmount(totalAmount)
+                .createdAt(now)
+                .expiresAt(expiresAt)
+                .build());
+
+        return new BillInquiryResponse(
+                saved.getId(),
+                ctx.billerId(),
+                ctx.billerCode(),
+                ctx.billerName(),
+                ctx.serviceId(),
+                ctx.serviceName(),
+                saved.getInputValues(),
+                billerInquiry != null ? billerInquiry.customerName() : null,
+                saved.getBillAmount(),
+                saved.getServiceFee(),
+                saved.getTotalAmount(),
+                "EGP",
+                saved.getCreatedAt(),
+                saved.getExpiresAt()
+        );
     }
 
     private PreparedPaymentContext prepareAndReservePayment(
@@ -507,8 +588,8 @@ public class PaymentService {
 
         String limitBreach = checkMandatoryFr18Limits(profile, payment.getTotalAmount(), now);
         if (limitBreach != null) {
-            payment.setFailureReason(limitBreach);
-            paymentTransitionService.transition(payment, PaymentStatus.REJECTED, limitBreach);
+            payment.setFailureReason(truncate(limitBreach, MAX_FAILURE_REASON_LENGTH));
+            payment = transitionPayment(payment, PaymentStatus.REJECTED, limitBreach, null);
             idempotencyRecord.setOriginalResult(REJECTED_LIMIT_PREFIX + limitBreach);
             idempotencyRecordRepository.save(idempotencyRecord);
             return new PreparedPaymentContext(payment, idempotencyRecord, biller, profile, limitBreach, null);
@@ -524,16 +605,16 @@ public class PaymentService {
             );
         } catch (InsufficientFundsException ex) {
             String reason = ex.getMessage() != null ? ex.getMessage() : "Insufficient available balance";
-            payment.setFailureReason(reason);
-            paymentTransitionService.transition(payment, PaymentStatus.REJECTED, reason);
+            payment.setFailureReason(truncate(reason, MAX_FAILURE_REASON_LENGTH));
+            payment = transitionPayment(payment, PaymentStatus.REJECTED, reason, null);
             idempotencyRecord.setOriginalResult(REJECTED_FUNDS_PREFIX + reason);
             idempotencyRecordRepository.save(idempotencyRecord);
             return new PreparedPaymentContext(payment, idempotencyRecord, biller, profile, null, reason);
         }
 
-        paymentTransitionService.transition(payment, PaymentStatus.FUNDS_HELD, "Funds reserved in customer wallet");
-        paymentTransitionService.transition(
-                payment, PaymentStatus.SENT_TO_BILLER, "Dispatching payment to " + biller.getCode()
+        payment = transitionPayment(payment, PaymentStatus.FUNDS_HELD, "Funds reserved in customer wallet", null);
+        payment = transitionPayment(
+                payment, PaymentStatus.SENT_TO_BILLER, "Dispatching payment to " + biller.getCode(), null
         );
         return new PreparedPaymentContext(payment, idempotencyRecord, biller, profile, null, null);
     }
@@ -542,18 +623,34 @@ public class PaymentService {
             PreparedPaymentContext ctx,
             BillerPaymentResponse billerResponse
     ) {
-        Payment payment = ctx.payment();
-        String maskedRaw = SensitiveDataMasker.mask(billerResponse.sanitizedRawResponse());
-        if (billerResponse.billerReference() != null && !billerResponse.billerReference().isBlank()) {
-            payment.setBillerReference(billerResponse.billerReference());
+        // Reload managed JPA entities in this transaction so @Version and any concurrent callback state are fresh
+        Payment payment = reloadManagedPayment(ctx.payment());
+        IdempotencyRecord idempotencyRecord = reloadManagedIdempotencyRecord(ctx.idempotencyRecord());
+
+        if (payment.getState().isTerminal()) {
+            log.info("Payment ref={} already reached terminal state={} before dispatch returned",
+                    payment.getReference(), payment.getState());
+            return snapshotAndReturn(idempotencyRecord, payment);
+        }
+
+        BillerResult result = (billerResponse != null && billerResponse.result() != null)
+                ? billerResponse.result()
+                : BillerResult.TIMEOUT;
+        String maskedRaw = (billerResponse != null)
+                ? SensitiveDataMasker.mask(billerResponse.sanitizedRawResponse())
+                : null;
+        String billerRef = (billerResponse != null) ? billerResponse.billerReference() : null;
+        String rawFailureReason = (billerResponse != null) ? billerResponse.failureReason() : null;
+
+        if (billerRef != null && !billerRef.isBlank()) {
+            payment.setBillerReference(truncate(billerRef, MAX_BILLER_REF_LENGTH));
         }
         if (maskedRaw != null) {
             payment.setLastBillerResponse(maskedRaw);
         }
 
-        BillerResult result = billerResponse.result();
         if (result == BillerResult.SUCCESS) {
-            completePayment(
+            payment = completePayment(
                     payment,
                     ctx.profile(),
                     ctx.biller().getName(),
@@ -561,25 +658,56 @@ public class PaymentService {
                     maskedRaw
             );
         } else if (result == BillerResult.FAILED) {
-            String failReason = (billerResponse.failureReason() != null && !billerResponse.failureReason().isBlank())
-                    ? billerResponse.failureReason()
+            String failReason = (rawFailureReason != null && !rawFailureReason.isBlank())
+                    ? rawFailureReason
                     : "Payment rejected by " + ctx.biller().getName();
-            failAndRefundPayment(payment, ctx.profile(), ctx.biller().getName(), failReason, maskedRaw);
+            payment = failAndRefundPayment(payment, ctx.profile(), ctx.biller().getName(), failReason, maskedRaw);
         } else if (result == BillerResult.TIMEOUT) {
-            markPaymentUnknown(payment, ctx.profile(), ctx.biller().getName(), billerResponse.failureReason(),
-                    maskedRaw);
+            payment = markPaymentUnknown(
+                    payment, ctx.profile(), ctx.biller().getName(), rawFailureReason, maskedRaw
+            );
         } else {
             // BillerResult.ACCEPTED (TopUpNet async) -> remain in SENT_TO_BILLER with funds held awaiting callback
-            paymentRepository.save(payment);
+            payment = paymentRepository.save(payment);
         }
 
+        return snapshotAndReturn(idempotencyRecord, payment);
+    }
+
+    private PaymentResponse snapshotAndReturn(IdempotencyRecord idempotencyRecord, Payment payment) {
         PaymentResponse response = PaymentResponse.from(payment);
-        ctx.idempotencyRecord().setOriginalResult(objectMapper.writeValueAsString(response));
-        idempotencyRecordRepository.save(ctx.idempotencyRecord());
+        idempotencyRecord.setOriginalResult(objectMapper.writeValueAsString(response));
+        idempotencyRecordRepository.save(idempotencyRecord);
         return response;
     }
 
-    private void completePayment(
+    private Payment reloadManagedPayment(Payment detached) {
+        if (detached.getId() == null) {
+            return detached;
+        }
+        return paymentRepository.findById(detached.getId()).orElse(detached);
+    }
+
+    private IdempotencyRecord reloadManagedIdempotencyRecord(IdempotencyRecord detached) {
+        if (detached.getId() == null) {
+            return detached;
+        }
+        return idempotencyRecordRepository.findById(detached.getId()).orElse(detached);
+    }
+
+    private Payment transitionPayment(
+            Payment payment,
+            PaymentStatus targetState,
+            String reason,
+            String sanitizedBillerResponse
+    ) {
+        Payment updated = (sanitizedBillerResponse != null)
+                ? paymentTransitionService.transition(payment, targetState, reason, sanitizedBillerResponse)
+                : paymentTransitionService.transition(payment, targetState, reason);
+        return updated != null ? updated : payment;
+    }
+
+    private Payment completePayment(
             Payment payment,
             CustomerProfileDto profile,
             String billerName,
@@ -596,57 +724,60 @@ public class PaymentService {
         );
         payment.setCompletedAt(clock.instant());
         payment.setNextRetryAt(null);
-        paymentTransitionService.transition(payment, PaymentStatus.COMPLETED, reason, sanitizedBillerResponse);
+        Payment updated = transitionPayment(payment, PaymentStatus.COMPLETED, reason, sanitizedBillerResponse);
 
         domainEventPublisher.publish(new PaymentCompletedEvent(
-                payment.getReference(),
-                payment.getCustomerId(),
+                updated.getReference(),
+                updated.getCustomerId(),
                 profile.phoneNumber(),
                 billerName,
-                payment.getBillAmount(),
-                payment.getServiceFee(),
-                payment.getTotalAmount(),
+                updated.getBillAmount(),
+                updated.getServiceFee(),
+                updated.getTotalAmount(),
                 null,
                 profile.preferredLanguage()
         ));
+        return updated;
     }
 
-    private void failAndRefundPayment(
+    private Payment failAndRefundPayment(
             Payment payment,
             CustomerProfileDto profile,
             String billerName,
             String failureReason,
             String sanitizedBillerResponse
     ) {
-        payment.setFailureReason(failureReason);
+        String safeReason = truncate(failureReason, MAX_FAILURE_REASON_LENGTH);
+        payment.setFailureReason(safeReason);
         payment.setNextRetryAt(null);
-        paymentTransitionService.transition(payment, PaymentStatus.FAILED, failureReason, sanitizedBillerResponse);
+        Payment failed = transitionPayment(payment, PaymentStatus.FAILED, safeReason, sanitizedBillerResponse);
 
         walletService.releaseHold(
-                payment.getFundingWalletId(),
-                payment.getId(),
-                payment.getCustomerId(),
-                payment.getTotalAmount(),
-                "Release hold after failed payment " + payment.getReference()
+                failed.getFundingWalletId(),
+                failed.getId(),
+                failed.getCustomerId(),
+                failed.getTotalAmount(),
+                "Release hold after failed payment " + failed.getReference()
         );
-        paymentTransitionService.transition(
-                payment, PaymentStatus.REFUNDED, "Held funds released back to customer wallet"
+        Payment refunded = transitionPayment(
+                failed, PaymentStatus.REFUNDED, "Held funds released back to customer wallet", null
         );
 
         domainEventPublisher.publish(new PaymentFailedEvent(
-                payment.getReference(),
-                payment.getCustomerId(),
+                refunded.getReference(),
+                refunded.getCustomerId(),
                 profile.phoneNumber(),
                 billerName,
-                payment.getBillAmount(),
-                payment.getServiceFee(),
-                payment.getTotalAmount(),
-                failureReason,
+                refunded.getBillAmount(),
+                refunded.getServiceFee(),
+                refunded.getTotalAmount(),
+                safeReason,
                 profile.preferredLanguage()
         ));
+        return refunded;
     }
 
-    private void markPaymentUnknown(
+    private Payment markPaymentUnknown(
             Payment payment,
             CustomerProfileDto profile,
             String billerName,
@@ -656,26 +787,30 @@ public class PaymentService {
         List<Integer> retryMinutes = configurationService.getIntList(ConfigurationService.UNKNOWN_RETRY_MINUTES);
         int firstOffset = retryMinutes.isEmpty() ? 1 : retryMinutes.getFirst();
         Instant firstRetryAt = clock.instant().plus(Duration.ofMinutes(firstOffset));
-        String reason = (timeoutReason != null && !timeoutReason.isBlank())
-                ? timeoutReason
-                : "Biller timed out; payment outcome is pending verification";
+        String reason = truncate(
+                (timeoutReason != null && !timeoutReason.isBlank())
+                        ? timeoutReason
+                        : "Biller timed out; payment outcome is pending verification",
+                MAX_FAILURE_REASON_LENGTH
+        );
 
         payment.setFailureReason(reason);
         payment.setUnknownRetryCount(0);
         payment.setNextRetryAt(firstRetryAt);
-        paymentTransitionService.transition(payment, PaymentStatus.UNKNOWN, reason, sanitizedBillerResponse);
+        Payment unknown = transitionPayment(payment, PaymentStatus.UNKNOWN, reason, sanitizedBillerResponse);
 
         domainEventPublisher.publish(new PaymentUnknownEvent(
-                payment.getReference(),
-                payment.getCustomerId(),
+                unknown.getReference(),
+                unknown.getCustomerId(),
                 profile.phoneNumber(),
                 billerName,
-                payment.getBillAmount(),
-                payment.getServiceFee(),
-                payment.getTotalAmount(),
+                unknown.getBillAmount(),
+                unknown.getServiceFee(),
+                unknown.getTotalAmount(),
                 reason,
                 profile.preferredLanguage()
         ));
+        return unknown;
     }
 
     private String checkMandatoryFr18Limits(CustomerProfileDto profile, BigDecimal totalAmount, Instant now) {
@@ -742,10 +877,14 @@ public class PaymentService {
     private BigDecimal resolveInquiryAmount(
             BillerInquiryResponse billerInquiry,
             BigDecimal requestedAmount,
-            BillerService service
+            BigDecimal serviceMinAmount,
+            BigDecimal serviceMaxAmount
     ) {
         if (billerInquiry != null && billerInquiry.amountDue() != null) {
             BigDecimal due = billerInquiry.amountDue().setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+            if (due.compareTo(BigDecimal.ZERO) <= 0) {
+                throw new InvalidRequestException("No payable balance due for this bill");
+            }
             if (requestedAmount != null) {
                 validateMoneyScale(requestedAmount, "Bill amount");
                 if (requestedAmount.compareTo(due) != 0) {
@@ -761,11 +900,11 @@ public class PaymentService {
             throw new InvalidRequestException("A positive amount is required for this biller service");
         }
         BigDecimal scaled = validateMoneyScale(requestedAmount, "Amount");
-        if (service.getMinAmount() != null && scaled.compareTo(service.getMinAmount()) < 0) {
-            throw new InvalidRequestException("Amount is below service minimum of " + service.getMinAmount() + " EGP");
+        if (serviceMinAmount != null && scaled.compareTo(serviceMinAmount) < 0) {
+            throw new InvalidRequestException("Amount is below service minimum of " + serviceMinAmount + " EGP");
         }
-        if (service.getMaxAmount() != null && scaled.compareTo(service.getMaxAmount()) > 0) {
-            throw new InvalidRequestException("Amount exceeds service maximum of " + service.getMaxAmount() + " EGP");
+        if (serviceMaxAmount != null && scaled.compareTo(serviceMaxAmount) > 0) {
+            throw new InvalidRequestException("Amount exceeds service maximum of " + serviceMaxAmount + " EGP");
         }
         return scaled;
     }
@@ -775,6 +914,13 @@ public class PaymentService {
             throw new InvalidRequestException(label + " must have at most 2 decimal places");
         }
         return value.setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+    }
+
+    private String truncate(String value, int maxLength) {
+        if (value == null || value.length() <= maxLength) {
+            return value;
+        }
+        return value.substring(0, maxLength);
     }
 
     private boolean isAccountBlocked(CustomerProfileDto profile, Instant now) {
@@ -819,6 +965,17 @@ public class PaymentService {
             stripes[i] = new Object();
         }
         return stripes;
+    }
+
+    private record ValidatedInquiryContext(
+            Long billerId,
+            String billerCode,
+            String billerName,
+            Long serviceId,
+            String serviceName,
+            BigDecimal minAmount,
+            BigDecimal maxAmount
+    ) {
     }
 
     private record PreparedPaymentContext(
