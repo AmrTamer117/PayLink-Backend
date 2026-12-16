@@ -102,16 +102,7 @@ public class WalletService {
     public WalletBalanceDto getBalance(Long walletId) {
         Wallet wallet = walletRepository.findById(walletId)
                 .orElseThrow(() -> new ResourceNotFoundException("Wallet not found: " + walletId));
-        BigDecimal available = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
-        BigDecimal held = sumBucket(wallet.getId(), BalanceBucket.HELD);
-        return new WalletBalanceDto(
-                wallet.getId(),
-                wallet.getUserId(),
-                wallet.getWalletType(),
-                wallet.getCurrency(),
-                available,
-                held
-        );
+        return toBalanceDto(wallet);
     }
 
     /**
@@ -314,6 +305,14 @@ public class WalletService {
         );
     }
 
+    /**
+     * Returns the authenticated user's profile, including customer verification level and
+     * dynamically configured daily payment limit (US-01 Scenario 2).
+     *
+     * @param userId authenticated account identifier
+     * @return {@link AccountProfileResponse} for the account
+     * @throws ResourceNotFoundException if the account does not exist
+     */
     @Transactional(readOnly = true)
     public AccountProfileResponse getAccountProfile(Long userId) {
         Account account = accountRepository.findById(userId)
@@ -326,10 +325,7 @@ public class WalletService {
         BigDecimal dailyLimit = null;
         if (account instanceof Customer customer) {
             verificationLevel = customer.getVerificationLevel();
-            String limitKey = (verificationLevel == VerificationLevel.VERIFIED)
-                    ? ConfigurationService.DAILY_LIMIT_VERIFIED
-                    : ConfigurationService.DAILY_LIMIT_BASIC;
-            dailyLimit = configurationService.getDecimal(limitKey).setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+            dailyLimit = resolveDailyLimit(customer);
         }
 
         return new AccountProfileResponse(
@@ -347,22 +343,31 @@ public class WalletService {
         );
     }
 
+    /**
+     * Computes available and held balances for the wallet owned by {@code userId}.
+     *
+     * @param userId wallet owner identifier
+     * @return read-only {@link WalletBalanceDto} with scale-2 EGP balances
+     * @throws ResourceNotFoundException if the wallet does not exist
+     */
     @Transactional(readOnly = true)
     public WalletBalanceDto getBalanceByUserId(Long userId) {
         Wallet wallet = walletRepository.findByUserId(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Wallet not found for user: " + userId));
-        BigDecimal available = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
-        BigDecimal held = sumBucket(wallet.getId(), BalanceBucket.HELD);
-        return new WalletBalanceDto(
-                wallet.getId(),
-                wallet.getUserId(),
-                wallet.getWalletType(),
-                wallet.getCurrency(),
-                available,
-                held
-        );
+        return toBalanceDto(wallet);
     }
 
+    /**
+     * Returns a customer's wallet balance when requested by the wallet owner or Support (read-only).
+     * Cross-customer access attempts fail with {@link AccessDeniedException} (US-03 Scenario 4, OQ-12).
+     *
+     * @param targetCustomerId target customer account identifier
+     * @param actorUserId      authenticated caller identifier
+     * @param actorRole        authenticated caller role
+     * @return read-only {@link WalletBalanceDto}
+     * @throws AccessDeniedException     if a customer requests another customer's wallet or role is unauthorized
+     * @throws ResourceNotFoundException if the target customer wallet does not exist
+     */
     @Transactional(readOnly = true)
     public WalletBalanceDto getBalanceForActor(Long targetCustomerId, Long actorUserId, Role actorRole) {
         if (actorRole == Role.CUSTOMER) {
@@ -375,6 +380,18 @@ public class WalletService {
         return getBalanceByUserId(targetCustomerId);
     }
 
+    /**
+     * Returns reverse-chronological paginated ledger entries ({@code created_at DESC, id DESC})
+     * for the authenticated customer's wallet, optionally filtered by entry type and date range (OQ-09/10).
+     *
+     * @param userId    customer account identifier
+     * @param entryType optional ledger transaction type filter
+     * @param from      optional inclusive lower timestamp bound
+     * @param to        optional inclusive upper timestamp bound
+     * @param page      zero-based page index
+     * @param size      page size in {@code [1, 100]}
+     * @return {@link PagedTransactionHistoryResponse}
+     */
     @Transactional(readOnly = true)
     public PagedTransactionHistoryResponse getTransactionHistory(
             Long userId,
@@ -384,39 +401,14 @@ public class WalletService {
             int page,
             int size
     ) {
-        if (page < 0) {
-            throw new InvalidRequestException("Page index must not be negative");
-        }
-        if (size < 1 || size > MAX_HISTORY_PAGE_SIZE) {
-            throw new InvalidRequestException("Page size must be between 1 and " + MAX_HISTORY_PAGE_SIZE);
-        }
-        if (from != null && to != null && from.isAfter(to)) {
-            throw new InvalidRequestException("'from' timestamp must not be after 'to' timestamp");
-        }
+        validateHistoryParams(page, size, from, to);
 
         Wallet wallet = walletRepository.findByUserId(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Wallet not found for user: " + userId));
 
-        Pageable pageable = PageRequest.of(page, size);
-        boolean hasDateRange = from != null || to != null;
-        Instant effectiveFrom = (from != null) ? from : Instant.EPOCH;
-        Instant effectiveTo = (to != null) ? to : MAX_HISTORY_INSTANT;
-
-        Page<LedgerEntry> resultPage;
-        if (entryType != null && hasDateRange) {
-            resultPage = ledgerEntryRepository.findHistoryByEntryTypeAndDateRange(
-                    wallet.getId(), entryType, effectiveFrom, effectiveTo, pageable
-            );
-        } else if (entryType != null) {
-            resultPage = ledgerEntryRepository.findHistoryByEntryType(wallet.getId(), entryType, pageable);
-        } else if (hasDateRange) {
-            resultPage = ledgerEntryRepository.findHistoryByDateRange(
-                    wallet.getId(), effectiveFrom, effectiveTo, pageable
-            );
-        } else {
-            resultPage = ledgerEntryRepository.findHistory(wallet.getId(), pageable);
-        }
-
+        Page<LedgerEntry> resultPage = resolveHistoryPage(
+                wallet.getId(), entryType, from, to, PageRequest.of(page, size)
+        );
         List<LedgerEntryResponse> items = resultPage.getContent().stream()
                 .map(LedgerEntryResponse::from)
                 .toList();
@@ -432,105 +424,53 @@ public class WalletService {
         );
     }
 
+    /**
+     * Credits a customer's wallet via simulated card authorization after verifying configured
+     * {@code [TOPUP_MIN_AMOUNT, TOPUP_MAX_AMOUNT]} bounds and recording an immutable ledger entry
+     * and audit entry in the same transaction (FR-3).
+     *
+     * @param userId  authenticated customer identifier
+     * @param request validated card top-up payload
+     * @return {@link TopUpResponse} containing the new balances
+     */
     @Transactional
     public TopUpResponse topUpByCard(Long userId, CardTopUpRequest request) {
-        if (request == null || request.amount() == null) {
-            throw new InvalidRequestException("Top-up amount is required");
+        if (request == null) {
+            throw new InvalidRequestException("Top-up request is required");
         }
-        if (request.amount().compareTo(BigDecimal.ZERO) <= 0) {
-            throw new InvalidRequestException("Top-up amount must be greater than zero");
-        }
-        if (request.amount().stripTrailingZeros().scale() > MONEY_SCALE) {
-            throw new InvalidRequestException("Top-up amount must have at most 2 decimal places");
-        }
-        BigDecimal amount = request.amount().setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-        BigDecimal minAmount = configurationService.getDecimal(ConfigurationService.TOPUP_MIN_AMOUNT)
-                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-        BigDecimal maxAmount = configurationService.getDecimal(ConfigurationService.TOPUP_MAX_AMOUNT)
-                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-        if (amount.compareTo(minAmount) < 0 || amount.compareTo(maxAmount) > 0) {
-            throw new InvalidRequestException(
-                    "Top-up amount must be between " + minAmount + " and " + maxAmount + " EGP"
-            );
-        }
+        BigDecimal amount = validateTopUpAmount(request.amount());
+        String sanitizedCard = validateAndAuthorizeCard(request);
 
-        if (request.cardNumber() == null || request.cardNumber().isBlank()) {
-            throw new InvalidRequestException("Card number is required");
-        }
-        String sanitizedCard = request.cardNumber().trim();
-        if (Boolean.TRUE.equals(request.simulateFailure()) || sanitizedCard.endsWith("0000")) {
-            throw new CardAuthorizationException("Card authorization declined by issuer");
-        }
+        Wallet wallet = lockWalletByUserId(userId, "Wallet not found for user: " + userId);
+        String reason = "Card top-up ending in " + maskCardLast4(sanitizedCard);
 
-        Wallet wallet = walletRepository.findByUserIdForUpdate(userId)
-                .or(() -> walletRepository.findByUserId(userId))
-                .orElseThrow(() -> new ResourceNotFoundException("Wallet not found for user: " + userId));
-
-        BigDecimal previousAvailable = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
-        String last4 = sanitizedCard.length() >= 4
-                ? sanitizedCard.substring(sanitizedCard.length() - 4)
-                : sanitizedCard;
-        String reason = "Card top-up ending in ****" + last4;
-
-        LedgerEntry entry = LedgerEntry.builder()
-                .walletId(wallet.getId())
-                .performedByUserId(userId)
-                .entryType(TransactionType.TOP_UP)
-                .balanceType(BalanceBucket.AVAILABLE)
-                .topupMethod(TopUpMethod.CARD)
-                .amount(amount)
-                .reason(reason)
-                .build();
-        LedgerEntry saved = ledgerEntryRepository.save(entry);
-
-        BigDecimal newAvailable = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
-        BigDecimal held = sumBucket(wallet.getId(), BalanceBucket.HELD);
-
-        recordWalletAudit(
+        return creditTopUp(
+                wallet,
                 userId,
-                "WALLET_TOP_UP_CARD",
-                wallet.getId(),
-                auditMap("availableBalance", previousAvailable),
-                auditMap("availableBalance", newAvailable,
-                        "topUpAmount", amount,
-                        "topUpMethod", TopUpMethod.CARD.name(),
-                        "entryId", saved.getId()),
-                reason
-        );
-
-        return new TopUpResponse(
-                saved.getId(),
-                wallet.getId(),
-                amount,
                 TopUpMethod.CARD,
-                newAvailable,
-                held,
-                wallet.getCurrency(),
-                saved.getCreatedAt()
+                amount,
+                "WALLET_TOP_UP_CARD",
+                reason,
+                null
         );
     }
 
+    /**
+     * Credits a target customer's wallet via an authorized Agent cash deposit after verifying
+     * configured {@code [TOPUP_MIN_AMOUNT, TOPUP_MAX_AMOUNT]} bounds and recording an immutable
+     * ledger entry ({@code performedByUserId = agentId}) and audit entry (FR-3).
+     *
+     * @param agentId    authenticated agent identifier
+     * @param customerId target customer identifier
+     * @param request    validated cash top-up payload
+     * @return {@link TopUpResponse} containing the customer's updated balances
+     */
     @Transactional
     public TopUpResponse topUpByAgentCash(Long agentId, Long customerId, AgentCashTopUpRequest request) {
-        if (request == null || request.amount() == null) {
-            throw new InvalidRequestException("Top-up amount is required");
+        if (request == null) {
+            throw new InvalidRequestException("Top-up request is required");
         }
-        if (request.amount().compareTo(BigDecimal.ZERO) <= 0) {
-            throw new InvalidRequestException("Top-up amount must be greater than zero");
-        }
-        if (request.amount().stripTrailingZeros().scale() > MONEY_SCALE) {
-            throw new InvalidRequestException("Top-up amount must have at most 2 decimal places");
-        }
-        BigDecimal amount = request.amount().setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-        BigDecimal minAmount = configurationService.getDecimal(ConfigurationService.TOPUP_MIN_AMOUNT)
-                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-        BigDecimal maxAmount = configurationService.getDecimal(ConfigurationService.TOPUP_MAX_AMOUNT)
-                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-        if (amount.compareTo(minAmount) < 0 || amount.compareTo(maxAmount) > 0) {
-            throw new InvalidRequestException(
-                    "Top-up amount must be between " + minAmount + " and " + maxAmount + " EGP"
-            );
-        }
+        BigDecimal amount = validateTopUpAmount(request.amount());
 
         Account targetAccount = accountRepository.findById(customerId)
                 .orElseThrow(() -> new ResourceNotFoundException("Customer not found: " + customerId));
@@ -538,21 +478,151 @@ public class WalletService {
             throw new ResourceNotFoundException("Customer not found: " + customerId);
         }
 
-        Wallet wallet = walletRepository.findByUserIdForUpdate(customerId)
-                .or(() -> walletRepository.findByUserId(customerId))
-                .orElseThrow(() -> new ResourceNotFoundException("Wallet not found for customer: " + customerId));
-
-        BigDecimal previousAvailable = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
+        Wallet wallet = lockWalletByUserId(customerId, "Wallet not found for customer: " + customerId);
         String reason = (request.reason() != null && !request.reason().isBlank())
                 ? request.reason().trim()
                 : "Agent cash deposit by agent " + agentId;
 
+        return creditTopUp(
+                wallet,
+                agentId,
+                TopUpMethod.AGENT_CASH,
+                amount,
+                "WALLET_TOP_UP_AGENT_CASH",
+                reason,
+                customerId
+        );
+    }
+
+    private Wallet lockWallet(Long walletId) {
+        return walletRepository.findByIdForUpdate(walletId)
+                .or(() -> walletRepository.findById(walletId))
+                .orElseThrow(() -> new ResourceNotFoundException("Wallet not found: " + walletId));
+    }
+
+    private Wallet lockWalletByUserId(Long userId, String notFoundMessage) {
+        return walletRepository.findByUserIdForUpdate(userId)
+                .or(() -> walletRepository.findByUserId(userId))
+                .orElseThrow(() -> new ResourceNotFoundException(notFoundMessage));
+    }
+
+    private WalletBalanceDto toBalanceDto(Wallet wallet) {
+        BigDecimal available = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
+        BigDecimal held = sumBucket(wallet.getId(), BalanceBucket.HELD);
+        return new WalletBalanceDto(
+                wallet.getId(),
+                wallet.getUserId(),
+                wallet.getWalletType(),
+                wallet.getCurrency(),
+                available,
+                held
+        );
+    }
+
+    private BigDecimal resolveDailyLimit(Customer customer) {
+        String limitKey = (customer.getVerificationLevel() == VerificationLevel.VERIFIED)
+                ? ConfigurationService.DAILY_LIMIT_VERIFIED
+                : ConfigurationService.DAILY_LIMIT_BASIC;
+        return configurationService.getDecimal(limitKey).setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+    }
+
+    private void validateHistoryParams(int page, int size, Instant from, Instant to) {
+        if (page < 0) {
+            throw new InvalidRequestException("Page index must not be negative");
+        }
+        if (size < 1 || size > MAX_HISTORY_PAGE_SIZE) {
+            throw new InvalidRequestException("Page size must be between 1 and " + MAX_HISTORY_PAGE_SIZE);
+        }
+        if (from != null && to != null && from.isAfter(to)) {
+            throw new InvalidRequestException("'from' timestamp must not be after 'to' timestamp");
+        }
+    }
+
+    private Page<LedgerEntry> resolveHistoryPage(
+            Long walletId,
+            TransactionType entryType,
+            Instant from,
+            Instant to,
+            Pageable pageable
+    ) {
+        boolean hasDateRange = from != null || to != null;
+        Instant effectiveFrom = (from != null) ? from : Instant.EPOCH;
+        Instant effectiveTo = (to != null) ? to : MAX_HISTORY_INSTANT;
+
+        if (entryType != null && hasDateRange) {
+            return ledgerEntryRepository.findHistoryByEntryTypeAndDateRange(
+                    walletId, entryType, effectiveFrom, effectiveTo, pageable
+            );
+        }
+        if (entryType != null) {
+            return ledgerEntryRepository.findHistoryByEntryType(walletId, entryType, pageable);
+        }
+        if (hasDateRange) {
+            return ledgerEntryRepository.findHistoryByDateRange(
+                    walletId, effectiveFrom, effectiveTo, pageable
+            );
+        }
+        return ledgerEntryRepository.findHistory(walletId, pageable);
+    }
+
+    private BigDecimal validateTopUpAmount(BigDecimal rawAmount) {
+        if (rawAmount == null) {
+            throw new InvalidRequestException("Top-up amount is required");
+        }
+        if (rawAmount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new InvalidRequestException("Top-up amount must be greater than zero");
+        }
+        if (rawAmount.stripTrailingZeros().scale() > MONEY_SCALE) {
+            throw new InvalidRequestException("Top-up amount must have at most 2 decimal places");
+        }
+        BigDecimal amount = rawAmount.setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+        BigDecimal minAmount = configurationService.getDecimal(ConfigurationService.TOPUP_MIN_AMOUNT)
+                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+        BigDecimal maxAmount = configurationService.getDecimal(ConfigurationService.TOPUP_MAX_AMOUNT)
+                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+        if (amount.compareTo(minAmount) < 0 || amount.compareTo(maxAmount) > 0) {
+            throw new InvalidRequestException(
+                    "Top-up amount must be between " + minAmount + " and " + maxAmount + " EGP"
+            );
+        }
+        return amount;
+    }
+
+    private String validateAndAuthorizeCard(CardTopUpRequest request) {
+        if (request.cardNumber() == null || request.cardNumber().isBlank()) {
+            throw new InvalidRequestException("Card number is required");
+        }
+        String sanitizedCard = request.cardNumber().trim();
+        if (Boolean.TRUE.equals(request.simulateFailure()) || sanitizedCard.endsWith("0000")) {
+            throw new CardAuthorizationException("Card authorization declined by issuer");
+        }
+        return sanitizedCard;
+    }
+
+    private String maskCardLast4(String cardNumber) {
+        String last4 = cardNumber.length() >= 4
+                ? cardNumber.substring(cardNumber.length() - 4)
+                : cardNumber;
+        return "****" + last4;
+    }
+
+    private TopUpResponse creditTopUp(
+            Wallet wallet,
+            Long performedByUserId,
+            TopUpMethod method,
+            BigDecimal amount,
+            String auditAction,
+            String reason,
+            Long targetCustomerId
+    ) {
+        BigDecimal previousAvailable = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
+
         LedgerEntry entry = LedgerEntry.builder()
                 .walletId(wallet.getId())
-                .performedByUserId(agentId)
+                .performedByUserId(performedByUserId)
                 .entryType(TransactionType.TOP_UP)
                 .balanceType(BalanceBucket.AVAILABLE)
-                .topupMethod(TopUpMethod.AGENT_CASH)
+                .topupMethod(method)
                 .amount(amount)
                 .reason(reason)
                 .build();
@@ -561,16 +631,22 @@ public class WalletService {
         BigDecimal newAvailable = sumBucket(wallet.getId(), BalanceBucket.AVAILABLE);
         BigDecimal held = sumBucket(wallet.getId(), BalanceBucket.HELD);
 
+        Map<String, Object> newState = auditMap(
+                "availableBalance", newAvailable,
+                "topUpAmount", amount,
+                "topUpMethod", method.name(),
+                "entryId", saved.getId()
+        );
+        if (targetCustomerId != null) {
+            newState.put("customerId", targetCustomerId);
+        }
+
         recordWalletAudit(
-                agentId,
-                "WALLET_TOP_UP_AGENT_CASH",
+                performedByUserId,
+                auditAction,
                 wallet.getId(),
                 auditMap("availableBalance", previousAvailable),
-                auditMap("availableBalance", newAvailable,
-                        "topUpAmount", amount,
-                        "topUpMethod", TopUpMethod.AGENT_CASH.name(),
-                        "customerId", customerId,
-                        "entryId", saved.getId()),
+                newState,
                 reason
         );
 
@@ -578,18 +654,12 @@ public class WalletService {
                 saved.getId(),
                 wallet.getId(),
                 amount,
-                TopUpMethod.AGENT_CASH,
+                method,
                 newAvailable,
                 held,
                 wallet.getCurrency(),
                 saved.getCreatedAt()
         );
-    }
-
-    private Wallet lockWallet(Long walletId) {
-        return walletRepository.findByIdForUpdate(walletId)
-                .or(() -> walletRepository.findById(walletId))
-                .orElseThrow(() -> new ResourceNotFoundException("Wallet not found: " + walletId));
     }
 
     private Wallet lockPlatformWallet() {

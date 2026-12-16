@@ -1,5 +1,8 @@
 package com.paylink.wallet.controller;
 
+import com.paylink.authentication.controller.AuthController;
+import com.paylink.authentication.dto.LoginRequest;
+import com.paylink.authentication.dto.RegisterRequest;
 import com.paylink.authentication.security.CustomUserDetails;
 import com.paylink.common.exception.GlobalExceptionHandler;
 import com.paylink.common.exception.InvalidRequestException;
@@ -24,6 +27,7 @@ import com.paylink.wallet.model.TransactionType;
 import com.paylink.wallet.model.VerificationLevel;
 import com.paylink.wallet.model.WalletType;
 import com.paylink.wallet.service.WalletService;
+import io.swagger.v3.oas.annotations.Operation;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -381,6 +385,87 @@ class WalletControllerTest {
                         .content(body))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.errorCode").value("RESOURCE_NOT_FOUND"));
+    }
+
+    @Test
+    void authAccountAndWalletEndpoints_AllEightHaveOpenApiOperationAnnotations() throws NoSuchMethodException {
+        List<Method> endpoints = List.of(
+                AuthController.class.getMethod("register", RegisterRequest.class),
+                AuthController.class.getMethod("login", LoginRequest.class),
+                AccountController.class.getMethod("getMyProfile", CustomUserDetails.class),
+                WalletController.class.getMethod("getMyWallet", CustomUserDetails.class),
+                WalletController.class.getMethod(
+                        "getMyTransactions",
+                        CustomUserDetails.class, int.class, int.class,
+                        TransactionType.class, Instant.class, Instant.class
+                ),
+                WalletController.class.getMethod("getCustomerWallet", Long.class, CustomUserDetails.class),
+                WalletController.class.getMethod("topUpByCard", CustomUserDetails.class, CardTopUpRequest.class),
+                WalletController.class.getMethod(
+                        "topUpByAgentCash", Long.class, CustomUserDetails.class, AgentCashTopUpRequest.class
+                )
+        );
+
+        assertThat(endpoints).hasSize(8);
+        for (Method endpoint : endpoints) {
+            Operation op = endpoint.getAnnotation(Operation.class);
+            assertThat(op)
+                    .as("Endpoint %s.%s must be documented with @Operation",
+                            endpoint.getDeclaringClass().getSimpleName(), endpoint.getName())
+                    .isNotNull();
+            assertThat(op.summary()).isNotBlank();
+        }
+    }
+
+    @Test
+    void getCustomerWallet_CustomerOwner_Returns200() throws Exception {
+        WalletBalanceDto balance = new WalletBalanceDto(
+                10L, CUSTOMER_ID, WalletType.CUSTOMER, "EGP",
+                new BigDecimal("500.00"), new BigDecimal("50.00")
+        );
+        when(walletService.getBalanceForActor(CUSTOMER_ID, CUSTOMER_ID, Role.CUSTOMER))
+                .thenReturn(balance);
+
+        mockMvc.perform(get("/api/v1/wallets/{customerId}", CUSTOMER_ID))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.userId").value(42))
+                .andExpect(jsonPath("$.availableBalance").value(500.00));
+    }
+
+    @Test
+    void topUpByCard_OutOfBoundsAmount_Returns400InvalidRequest() throws Exception {
+        when(walletService.topUpByCard(eq(CUSTOMER_ID), any(CardTopUpRequest.class)))
+                .thenThrow(new InvalidRequestException("Top-up amount must be between 10.00 and 10000.00 EGP"));
+
+        String body = """
+                {
+                  "amount": 5.00,
+                  "cardNumber": "4111111111114242"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/wallets/me/top-up/card")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_REQUEST"));
+    }
+
+    @Test
+    void topUpByAgentCash_MissingAmount_Returns400ValidationError() throws Exception {
+        currentPrincipal = agentPrincipal(AGENT_ID);
+        String body = """
+                {
+                  "reason": "Missing amount"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/agent/wallets/{customerId}/top-up/cash", CUSTOMER_ID)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details.amount").exists());
     }
 
     private void assertPreAuthorize(Method method, String expectedExpression) {

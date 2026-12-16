@@ -232,6 +232,14 @@ class WalletEndpointsServiceTest {
         verify(walletRepository, never()).findByUserId(any());
     }
 
+    @Test
+    void getBalanceForActor_AgentRole_ThrowsAccessDeniedException() {
+        assertThatThrownBy(() -> walletService.getBalanceForActor(CUSTOMER_ID, AGENT_ID, Role.AGENT))
+                .isInstanceOf(AccessDeniedException.class);
+
+        verify(walletRepository, never()).findByUserId(any());
+    }
+
     // =========================================================================
     // Paginated Transaction History (FR-4 / OQ-09 & OQ-10)
     // =========================================================================
@@ -308,6 +316,25 @@ class WalletEndpointsServiceTest {
         assertThatThrownBy(() -> walletService.getTransactionHistory(
                 CUSTOMER_ID, null, null, null, 0, 101
         )).isInstanceOf(InvalidRequestException.class);
+    }
+
+    @Test
+    void getTransactionHistory_ExactMaxSize100AndSingleSidedDateFilter_Succeeds() {
+        Wallet wallet = buildWallet(WALLET_ID, CUSTOMER_ID);
+        Instant from = Instant.parse("2026-12-01T00:00:00Z");
+        Page<LedgerEntry> emptyPage = new PageImpl<>(List.of(), PageRequest.of(0, 100), 0);
+
+        when(walletRepository.findByUserId(CUSTOMER_ID)).thenReturn(Optional.of(wallet));
+        when(ledgerEntryRepository.findHistoryByDateRange(
+                eq(WALLET_ID), eq(from), any(Instant.class), eq(PageRequest.of(0, 100))
+        )).thenReturn(emptyPage);
+
+        PagedTransactionHistoryResponse history = walletService.getTransactionHistory(
+                CUSTOMER_ID, null, from, null, 0, 100
+        );
+
+        assertThat(history.size()).isEqualTo(100);
+        assertThat(history.content()).isEmpty();
     }
 
     @Test
@@ -433,6 +460,52 @@ class WalletEndpointsServiceTest {
         verify(auditService, never()).record(any(), any(), any(), any(), any(), any(), any());
     }
 
+    @Test
+    void topUpByCard_ExactMinAndMaxInclusiveBounds_Succeed() {
+        Wallet wallet = buildWallet(WALLET_ID, CUSTOMER_ID);
+        stubTopUpBounds();
+        when(walletRepository.findByUserIdForUpdate(CUSTOMER_ID)).thenReturn(Optional.of(wallet));
+        when(ledgerEntryRepository.sumAmountByWalletIdAndBalanceType(WALLET_ID, BalanceBucket.AVAILABLE))
+                .thenReturn(new BigDecimal("0.00"), new BigDecimal("10.00"),
+                        new BigDecimal("10.00"), new BigDecimal("10010.00"));
+        when(ledgerEntryRepository.sumAmountByWalletIdAndBalanceType(WALLET_ID, BalanceBucket.HELD))
+                .thenReturn(new BigDecimal("0.00"));
+        when(ledgerEntryRepository.save(any(LedgerEntry.class))).thenAnswer(invocation -> {
+            LedgerEntry input = invocation.getArgument(0);
+            return LedgerEntry.builder()
+                    .id(700L)
+                    .walletId(input.getWalletId())
+                    .performedByUserId(input.getPerformedByUserId())
+                    .entryType(input.getEntryType())
+                    .balanceType(input.getBalanceType())
+                    .topupMethod(input.getTopupMethod())
+                    .amount(input.getAmount())
+                    .reason(input.getReason())
+                    .createdAt(Instant.parse("2026-12-16T17:00:00Z"))
+                    .build();
+        });
+
+        TopUpResponse minResp = walletService.topUpByCard(
+                CUSTOMER_ID, new CardTopUpRequest(new BigDecimal("10.00"), "4111111111114242", false)
+        );
+        TopUpResponse maxResp = walletService.topUpByCard(
+                CUSTOMER_ID, new CardTopUpRequest(new BigDecimal("10000.00"), "4111111111114242", false)
+        );
+
+        assertThat(minResp.amount()).isEqualTo(new BigDecimal("10.00"));
+        assertThat(maxResp.amount()).isEqualTo(new BigDecimal("10000.00"));
+    }
+
+    @Test
+    void topUpByCard_MoreThanTwoDecimalPlaces_ThrowsInvalidRequestException() {
+        CardTopUpRequest request = new CardTopUpRequest(new BigDecimal("100.125"), "4111111111114242", false);
+
+        assertThatThrownBy(() -> walletService.topUpByCard(CUSTOMER_ID, request))
+                .isInstanceOf(InvalidRequestException.class);
+
+        verify(ledgerEntryRepository, never()).save(any(LedgerEntry.class));
+    }
+
     // =========================================================================
     // Agent Cash Deposit (FR-3)
     // =========================================================================
@@ -518,6 +591,59 @@ class WalletEndpointsServiceTest {
         )).isInstanceOf(ResourceNotFoundException.class);
 
         verify(ledgerEntryRepository, never()).save(any(LedgerEntry.class));
+    }
+
+    @Test
+    void topUpByAgentCash_TargetIsNotCustomerAccount_ThrowsResourceNotFoundException() {
+        stubTopUpBounds();
+        SupportAccount support = SupportAccount.builder()
+                .id(SUPPORT_ID)
+                .role(Role.SUPPORT)
+                .fullName("Support Specialist")
+                .phoneNumber("01112345678")
+                .email("support@paylink.eg")
+                .passwordHash("hashed")
+                .build();
+        when(accountRepository.findById(SUPPORT_ID)).thenReturn(Optional.of(support));
+
+        assertThatThrownBy(() -> walletService.topUpByAgentCash(
+                AGENT_ID, SUPPORT_ID, new AgentCashTopUpRequest(new BigDecimal("100.00"), "Invalid target")
+        )).isInstanceOf(ResourceNotFoundException.class);
+
+        verify(ledgerEntryRepository, never()).save(any(LedgerEntry.class));
+    }
+
+    @Test
+    void topUpByAgentCash_BlankReason_UsesDefaultAgentDepositReason() {
+        Customer customer = buildCustomer(CUSTOMER_ID, VerificationLevel.BASIC);
+        Wallet wallet = buildWallet(WALLET_ID, CUSTOMER_ID);
+        stubTopUpBounds();
+        when(accountRepository.findById(CUSTOMER_ID)).thenReturn(Optional.of(customer));
+        when(walletRepository.findByUserIdForUpdate(CUSTOMER_ID)).thenReturn(Optional.of(wallet));
+        when(ledgerEntryRepository.sumAmountByWalletIdAndBalanceType(WALLET_ID, BalanceBucket.AVAILABLE))
+                .thenReturn(new BigDecimal("0.00"), new BigDecimal("100.00"));
+        when(ledgerEntryRepository.sumAmountByWalletIdAndBalanceType(WALLET_ID, BalanceBucket.HELD))
+                .thenReturn(new BigDecimal("0.00"));
+        when(ledgerEntryRepository.save(any(LedgerEntry.class))).thenAnswer(invocation -> {
+            LedgerEntry input = invocation.getArgument(0);
+            return LedgerEntry.builder()
+                    .id(602L)
+                    .walletId(input.getWalletId())
+                    .performedByUserId(input.getPerformedByUserId())
+                    .entryType(input.getEntryType())
+                    .balanceType(input.getBalanceType())
+                    .topupMethod(input.getTopupMethod())
+                    .amount(input.getAmount())
+                    .reason(input.getReason())
+                    .createdAt(Instant.parse("2026-12-16T17:15:00Z"))
+                    .build();
+        });
+
+        walletService.topUpByAgentCash(AGENT_ID, CUSTOMER_ID, new AgentCashTopUpRequest(new BigDecimal("100.00"), "  "));
+
+        ArgumentCaptor<LedgerEntry> entryCaptor = ArgumentCaptor.forClass(LedgerEntry.class);
+        verify(ledgerEntryRepository).save(entryCaptor.capture());
+        assertThat(entryCaptor.getValue().getReason()).contains("Agent cash deposit");
     }
 
     private void stubTopUpBounds() {
