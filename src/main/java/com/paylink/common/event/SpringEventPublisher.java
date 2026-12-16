@@ -26,4 +26,9 @@ public class SpringEventPublisher implements DomainEventPublisher {
     public void publish(PaymentUnknownEvent event) {
         applicationEventPublisher.publishEvent(Objects.requireNonNull(event, "event must not be null"));
     }
+
+    @Override
+    public void publish(BillerResultReceived event) {
+        applicationEventPublisher.publishEvent(Objects.requireNonNull(event, "event must not be null"));
+    }
 }
