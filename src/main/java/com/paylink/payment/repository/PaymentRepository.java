@@ -18,6 +18,8 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
 
     Optional<Payment> findByReference(String reference);
 
+    boolean existsByInquiryIdAndStateIn(Long inquiryId, Collection<PaymentStatus> states);
+
     @Query("SELECT p FROM Payment p WHERE p.customerId = :customerId "
             + "ORDER BY p.createdAt DESC, p.id DESC")
     Page<Payment> findByCustomerIdOrderByCreatedAtDesc(

@@ -4,8 +4,6 @@ import com.paylink.biller.model.Biller;
 import com.paylink.biller.model.BillerService;
 import com.paylink.biller.model.BillerStatus;
 import com.paylink.biller.model.ProcessingMode;
-import com.paylink.biller.repository.BillerRepository;
-import com.paylink.biller.repository.BillerServiceRepository;
 import com.paylink.biller.service.CatalogService;
 import com.paylink.common.event.BillerResultReceived;
 import com.paylink.common.event.DomainEventPublisher;
@@ -118,10 +116,6 @@ class PaymentServiceTest {
     @Mock
     private CatalogService catalogService;
     @Mock
-    private BillerRepository billerRepository;
-    @Mock
-    private BillerServiceRepository billerServiceRepository;
-    @Mock
     private FeeService feeService;
     @Mock
     private WalletService walletService;
@@ -151,8 +145,6 @@ class PaymentServiceTest {
                 idempotencyRecordRepository,
                 transitionService,
                 catalogService,
-                billerRepository,
-                billerServiceRepository,
                 feeService,
                 walletService,
                 billerGatewayService,
@@ -686,7 +678,7 @@ class PaymentServiceTest {
                 .build();
         when(paymentRepository.findByReference("PAY-CB-1")).thenReturn(Optional.of(p));
         when(walletService.getCustomerProfile(CUSTOMER_ID)).thenReturn(profileOf(VerificationLevel.BASIC));
-        when(billerRepository.findById(TOPUPNET_ID))
+        when(catalogService.findBillerById(TOPUPNET_ID))
                 .thenReturn(Optional.of(billerOf(TOPUPNET_ID, "TOPUPNET", "TopUpNet", ProcessingMode.ASYNC_CALLBACK)));
 
         PaymentResponse resp = paymentService.resolveFromCallbackOrRecon(
@@ -717,7 +709,7 @@ class PaymentServiceTest {
                 .build();
         when(paymentRepository.findByReference("PAY-REC-1")).thenReturn(Optional.of(p));
         when(walletService.getCustomerProfile(CUSTOMER_ID)).thenReturn(profileOf(VerificationLevel.BASIC));
-        when(billerRepository.findById(ELECTROCO_ID))
+        when(catalogService.findBillerById(ELECTROCO_ID))
                 .thenReturn(Optional.of(billerOf(ELECTROCO_ID, "ELECTROCO", "ElectroCo", ProcessingMode.SYNC)));
 
         PaymentResponse resp = paymentService.resolveFromCallbackOrRecon(
@@ -886,8 +878,8 @@ class PaymentServiceTest {
                 new BigDecimal("150.00"), new BigDecimal("2.50"), NOW.plusSeconds(300)
         );
         when(billInquiryRepository.findById(55L)).thenReturn(Optional.of(inquiry));
-        when(billerRepository.findById(ELECTROCO_ID)).thenReturn(Optional.of(electroCo));
-        when(billerServiceRepository.findById(ELECTROCO_SERVICE_ID)).thenReturn(Optional.of(service));
+        when(catalogService.findBillerById(ELECTROCO_ID)).thenReturn(Optional.of(electroCo));
+        when(catalogService.findServiceById(ELECTROCO_SERVICE_ID)).thenReturn(Optional.of(service));
 
         BillInquiryResponse resp = paymentService.getInquiry(CUSTOMER_ID, 55L);
 
@@ -1064,7 +1056,7 @@ class PaymentServiceTest {
 
         when(paymentRepository.findByReference("PAY-RACE-1")).thenReturn(Optional.of(pending));
         when(walletService.getCustomerProfile(CUSTOMER_ID)).thenReturn(profileOf(VerificationLevel.BASIC));
-        when(billerRepository.findById(TOPUPNET_ID)).thenReturn(Optional.of(topUpNet));
+        when(catalogService.findBillerById(TOPUPNET_ID)).thenReturn(Optional.of(topUpNet));
 
         ExecutorService pool = Executors.newFixedThreadPool(4);
         CountDownLatch ready = new CountDownLatch(4);

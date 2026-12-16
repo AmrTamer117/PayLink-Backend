@@ -10,6 +10,7 @@ import com.paylink.biller.model.Biller;
 import com.paylink.biller.model.BillerService;
 
 import java.util.Map;
+import java.util.Optional;
 
 public interface CatalogService {
 
@@ -33,6 +34,10 @@ public interface CatalogService {
     Biller getActiveBiller(Long billerId);
 
     BillerService getActiveService(Long serviceId);
+
+    Optional<Biller> findBillerById(Long billerId);
+
+    Optional<BillerService> findServiceById(Long serviceId);
 
     void validateInputValues(BillerService service, Map<String, Object> inputValues);
 }

@@ -2,8 +2,6 @@ package com.paylink.payment.service;
 
 import com.paylink.biller.model.Biller;
 import com.paylink.biller.model.BillerService;
-import com.paylink.biller.repository.BillerRepository;
-import com.paylink.biller.repository.BillerServiceRepository;
 import com.paylink.biller.service.CatalogService;
 import com.paylink.common.event.DomainEventPublisher;
 import com.paylink.common.event.PaymentCompletedEvent;
@@ -95,6 +93,13 @@ public class PaymentService {
             PaymentStatus.UNKNOWN,
             PaymentStatus.COMPLETED
     );
+    private static final Set<PaymentStatus> CONSUMED_INQUIRY_STATES = EnumSet.of(
+            PaymentStatus.INITIATED,
+            PaymentStatus.FUNDS_HELD,
+            PaymentStatus.SENT_TO_BILLER,
+            PaymentStatus.UNKNOWN,
+            PaymentStatus.COMPLETED
+    );
 
     private final BillInquiryRepository billInquiryRepository;
     private final PaymentRepository paymentRepository;
@@ -102,8 +107,6 @@ public class PaymentService {
     private final IdempotencyRecordRepository idempotencyRecordRepository;
     private final PaymentTransitionService paymentTransitionService;
     private final CatalogService catalogService;
-    private final BillerRepository billerRepository;
-    private final BillerServiceRepository billerServiceRepository;
     private final FeeService feeService;
     private final WalletService walletService;
     private final BillerGatewayService billerGatewayService;
@@ -113,6 +116,7 @@ public class PaymentService {
     private final Clock clock;
     private final PlatformTransactionManager transactionManager;
     private final Object[] idempotencyLockStripes = initLockStripes();
+    private final Object[] inquiryLockStripes = initLockStripes();
     private final Object[] resolutionLockStripes = initLockStripes();
 
     @Autowired
@@ -123,8 +127,6 @@ public class PaymentService {
             IdempotencyRecordRepository idempotencyRecordRepository,
             PaymentTransitionService paymentTransitionService,
             CatalogService catalogService,
-            BillerRepository billerRepository,
-            BillerServiceRepository billerServiceRepository,
             FeeService feeService,
             WalletService walletService,
             BillerGatewayService billerGatewayService,
@@ -141,8 +143,6 @@ public class PaymentService {
                 idempotencyRecordRepository,
                 paymentTransitionService,
                 catalogService,
-                billerRepository,
-                billerServiceRepository,
                 feeService,
                 walletService,
                 billerGatewayService,
@@ -161,8 +161,6 @@ public class PaymentService {
             IdempotencyRecordRepository idempotencyRecordRepository,
             PaymentTransitionService paymentTransitionService,
             CatalogService catalogService,
-            BillerRepository billerRepository,
-            BillerServiceRepository billerServiceRepository,
             FeeService feeService,
             WalletService walletService,
             BillerGatewayService billerGatewayService,
@@ -178,8 +176,6 @@ public class PaymentService {
         this.idempotencyRecordRepository = idempotencyRecordRepository;
         this.paymentTransitionService = paymentTransitionService;
         this.catalogService = catalogService;
-        this.billerRepository = billerRepository;
-        this.billerServiceRepository = billerServiceRepository;
         this.feeService = feeService;
         this.walletService = walletService;
         this.billerGatewayService = billerGatewayService;
@@ -225,8 +221,8 @@ public class PaymentService {
         if (!inquiry.getCustomerId().equals(customerId)) {
             throw new AccessDeniedException("Customers can only access their own bill inquiries");
         }
-        Biller biller = billerRepository.findById(inquiry.getBillerId()).orElse(null);
-        BillerService service = billerServiceRepository.findById(inquiry.getServiceId()).orElse(null);
+        Biller biller = catalogService.findBillerById(inquiry.getBillerId()).orElse(null);
+        BillerService service = catalogService.findServiceById(inquiry.getServiceId()).orElse(null);
 
         return new BillInquiryResponse(
                 inquiry.getId(),
@@ -280,8 +276,12 @@ public class PaymentService {
                 return handleExistingIdempotencyRecord(existingRecord.get(), payloadHash);
             }
 
-            PreparedPaymentContext prepared = executeInTransaction(() ->
-                    prepareAndReservePayment(customerId, trimmedKey, payloadHash, request));
+            PreparedPaymentContext prepared;
+            Object inquiryLock = resolveLock(inquiryLockStripes, String.valueOf(request.inquiryId()));
+            synchronized (inquiryLock) {
+                prepared = executeInTransaction(() ->
+                        prepareAndReservePayment(customerId, trimmedKey, payloadHash, request));
+            }
 
             if (prepared.limitBreachReason() != null) {
                 throw new PaymentLimitExceededException(prepared.limitBreachReason());
@@ -291,13 +291,7 @@ public class PaymentService {
             }
 
             // Phase 2: External biller dispatch outside DB transaction so no DB connection is held open
-            BillerPaymentResponse billerResponse = billerGatewayService.pay(new BillerPaymentRequest(
-                    prepared.biller().getCode(),
-                    prepared.payment().getReference(),
-                    prepared.payment().getBillAmount(),
-                    "EGP",
-                    prepared.payment().getInputValues()
-            ));
+            BillerPaymentResponse billerResponse = dispatchToBillerSafely(prepared);
 
             // Phase 3: Synchronize on payment reference so an ultra-fast async callback cannot race dispatch
             Object refLock = resolveLock(resolutionLockStripes, prepared.payment().getReference());
@@ -416,7 +410,7 @@ public class PaymentService {
                 }
 
                 CustomerProfileDto profile = walletService.getCustomerProfile(payment.getCustomerId());
-                String billerName = billerRepository.findById(payment.getBillerId())
+                String billerName = catalogService.findBillerById(payment.getBillerId())
                         .map(Biller::getName)
                         .orElse("Biller");
                 String maskedRaw = SensitiveDataMasker.mask(sanitizedRawResponse);
@@ -545,6 +539,12 @@ public class PaymentService {
         if (inquiry.isExpired(now)) {
             throw new InvalidRequestException("Bill inquiry has expired; please create a new inquiry");
         }
+        if (paymentRepository.existsByInquiryIdAndStateIn(inquiry.getId(), CONSUMED_INQUIRY_STATES)) {
+            throw new BusinessConflictException(
+                    "INQUIRY_ALREADY_CONSUMED",
+                    "Bill inquiry has already been used for a payment; please create a new inquiry"
+            );
+        }
         if (request.amount() != null) {
             validateMoneyScale(request.amount(), "Payment amount");
             if (request.amount().compareTo(inquiry.getBillAmount()) != 0) {
@@ -617,6 +617,33 @@ public class PaymentService {
                 payment, PaymentStatus.SENT_TO_BILLER, "Dispatching payment to " + biller.getCode(), null
         );
         return new PreparedPaymentContext(payment, idempotencyRecord, biller, profile, null, null);
+    }
+
+    private BillerPaymentResponse dispatchToBillerSafely(PreparedPaymentContext prepared) {
+        String billerCode = prepared.biller().getCode();
+        String paymentRef = prepared.payment().getReference();
+        try {
+            return billerGatewayService.pay(new BillerPaymentRequest(
+                    billerCode,
+                    paymentRef,
+                    prepared.payment().getBillAmount(),
+                    "EGP",
+                    prepared.payment().getInputValues()
+            ));
+        } catch (RuntimeException ex) {
+            log.error("Unexpected biller dispatch exception for ref={} biller={}: {}",
+                    paymentRef, billerCode, ex.getMessage(), ex);
+            return new BillerPaymentResponse(
+                    billerCode,
+                    paymentRef,
+                    null,
+                    BillerResult.TIMEOUT,
+                    "Unexpected biller dispatch error; payment outcome is pending verification",
+                    "DISPATCH_ERROR",
+                    null,
+                    clock.instant()
+            );
+        }
     }
 
     private PaymentResponse finalizeBillerDispatch(
