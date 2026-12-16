@@ -4,6 +4,10 @@ import com.paylink.common.exception.InvalidStateTransitionException;
 import com.paylink.common.service.AuditService;
 import com.paylink.payment.model.Payment;
 import com.paylink.payment.model.PaymentStatus;
+import com.paylink.payment.model.PaymentTransition;
+import com.paylink.payment.repository.PaymentRepository;
+import com.paylink.payment.repository.PaymentTransitionRepository;
+import com.paylink.payment.service.PaymentTransitionService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -17,10 +21,12 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class PaymentStateMachineTest {
@@ -29,23 +35,35 @@ class PaymentStateMachineTest {
     private static final String REJECTION_AUDIT_ACTION = "PAYMENT_STATE_TRANSITION_REJECTED";
 
     @Mock
+    private PaymentRepository paymentRepository;
+    @Mock
+    private PaymentTransitionRepository transitionRepository;
+    @Mock
     private AuditService auditService;
 
-    private PaymentStateMachine stateMachine;
+    private PaymentTransitionService transitionService;
 
     @BeforeEach
     void setUp() {
-        stateMachine = new PaymentStateMachine(auditService);
+        transitionService = new PaymentTransitionService(
+                paymentRepository, transitionRepository, auditService);
     }
 
     @ParameterizedTest
     @MethodSource("validTransitions")
     void acceptsEverySection25Transition(PaymentStatus from, PaymentStatus to) {
         Payment payment = paymentInState(from);
+        when(paymentRepository.save(payment)).thenReturn(payment);
+        when(transitionRepository.save(any(PaymentTransition.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
 
-        stateMachine.transition(payment, to, "Section 2.5 transition");
+        transitionService.transition(payment, to, "Section 2.5 transition");
 
         assertEquals(to, payment.getState());
+        assertEquals(from, payment.getTransitions().getFirst().getFromState());
+        assertEquals(to, payment.getTransitions().getFirst().getToState());
+        verify(paymentRepository).save(payment);
+        verify(transitionRepository).save(any(PaymentTransition.class));
         verify(auditService).record(
                 isNull(),
                 anyString(),
@@ -64,11 +82,14 @@ class PaymentStateMachineTest {
 
         InvalidStateTransitionException exception = assertThrows(
                 InvalidStateTransitionException.class,
-                () -> stateMachine.transition(payment, to, "Illegal transition"));
+                () -> transitionService.transition(payment, to, "Illegal transition"));
 
         assertEquals(409, exception.getStatus());
         assertEquals("INVALID_STATE_TRANSITION", exception.getErrorCode());
         assertEquals(from, payment.getState());
+        verify(paymentRepository, org.mockito.Mockito.never()).save(any(Payment.class));
+        verify(transitionRepository, org.mockito.Mockito.never())
+                .save(any(PaymentTransition.class));
         verify(auditService).record(
                 isNull(),
                 eq(REJECTION_AUDIT_ACTION),
