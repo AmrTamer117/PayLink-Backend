@@ -23,6 +23,9 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
+import com.paylink.fee.strategy.FixedFeeStrategy;
+import com.paylink.fee.strategy.PercentageFeeStrategy;
+import com.paylink.fee.strategy.TieredFeeStrategy;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -49,7 +52,13 @@ class FeeServiceTest {
     @BeforeEach
     void setUp() {
         Clock fixedClock = Clock.fixed(TODAY.atStartOfDay(CAIRO_ZONE).toInstant(), CAIRO_ZONE);
-        feeService = new FeeServiceImpl(feeRuleRepository, promotionRepository, auditService, fixedClock);
+        feeService = new FeeServiceImpl(
+                feeRuleRepository,
+                promotionRepository,
+                auditService,
+                List.of(new FixedFeeStrategy(), new PercentageFeeStrategy(), new TieredFeeStrategy()),
+                fixedClock
+        );
     }
 
     @Nested

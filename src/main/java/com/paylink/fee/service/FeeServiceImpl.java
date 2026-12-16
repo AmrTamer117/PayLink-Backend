@@ -5,9 +5,11 @@ import com.paylink.common.service.AuditService;
 import com.paylink.fee.dto.CreatePromotionRequest;
 import com.paylink.fee.dto.PromotionResponse;
 import com.paylink.fee.model.FeeRule;
+import com.paylink.fee.model.FeeType;
 import com.paylink.fee.model.Promotion;
 import com.paylink.fee.repository.FeeRuleRepository;
 import com.paylink.fee.repository.PromotionRepository;
+import com.paylink.fee.strategy.FeeStrategy;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -17,8 +19,11 @@ import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 public class FeeServiceImpl implements FeeService {
@@ -29,22 +34,32 @@ public class FeeServiceImpl implements FeeService {
     private final FeeRuleRepository feeRuleRepository;
     private final PromotionRepository promotionRepository;
     private final AuditService auditService;
+    private final Map<FeeType, FeeStrategy> strategyMap;
     private final Clock clock;
 
     @Autowired
     public FeeServiceImpl(FeeRuleRepository feeRuleRepository,
                           PromotionRepository promotionRepository,
-                          AuditService auditService) {
-        this(feeRuleRepository, promotionRepository, auditService, Clock.system(ZoneId.of("Africa/Cairo")));
+                          AuditService auditService,
+                          List<FeeStrategy> strategies) {
+        this(feeRuleRepository, promotionRepository, auditService, strategies, Clock.system(ZoneId.of("Africa/Cairo")));
     }
 
     public FeeServiceImpl(FeeRuleRepository feeRuleRepository,
                           PromotionRepository promotionRepository,
                           AuditService auditService,
+                          List<FeeStrategy> strategies,
                           Clock clock) {
         this.feeRuleRepository = feeRuleRepository;
         this.promotionRepository = promotionRepository;
         this.auditService = auditService;
+        this.strategyMap = strategies.stream()
+                .collect(Collectors.toMap(
+                        FeeStrategy::supportedType,
+                        Function.identity(),
+                        (a, b) -> a,
+                        () -> new EnumMap<>(FeeType.class)
+                ));
         this.clock = clock;
     }
 
@@ -65,20 +80,12 @@ public class FeeServiceImpl implements FeeService {
         FeeRule rule = feeRuleRepository.findFirstByServiceIdAndStatusOrderByEffectiveFromDesc(serviceId, BillerStatus.ACTIVE)
                 .orElseThrow(() -> new IllegalArgumentException("No active fee rule found for serviceId: " + serviceId));
 
-        return switch (rule.getFeeType()) {
-            case FIXED -> rule.getFixedAmount().setScale(2, RoundingMode.HALF_UP);
-            case PERCENTAGE -> {
-                BigDecimal computed = billAmount.multiply(rule.getPercentageRate())
-                        .setScale(2, RoundingMode.HALF_UP);
-                yield rule.getMinFee() != null ? computed.max(rule.getMinFee()).setScale(2, RoundingMode.HALF_UP) : computed;
-            }
-            case TIERED -> {
-                BigDecimal fee = billAmount.compareTo(rule.getTierThreshold()) <= 0
-                        ? rule.getFixedAmount()
-                        : rule.getFeeAboveThreshold();
-                yield fee.setScale(2, RoundingMode.HALF_UP);
-            }
-        };
+        FeeStrategy strategy = strategyMap.get(rule.getFeeType());
+        if (strategy == null) {
+            throw new IllegalStateException("No FeeStrategy registered for type: " + rule.getFeeType());
+        }
+
+        return strategy.calculate(rule, billAmount);
     }
 
     @Override
