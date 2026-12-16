@@ -10,6 +10,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Getter;
@@ -25,6 +26,9 @@ import java.util.Map;
 @Table(name = "biller_callback", indexes = {
         @Index(name = "idx_callback_biller_event", columnList = "biller_id, external_event_id"),
         @Index(name = "idx_callback_payment", columnList = "payment_id")
+}, uniqueConstraints = {
+        @UniqueConstraint(name = "uk_callback_biller_event",
+                columnNames = {"biller_id", "external_event_id"})
 })
 @Getter
 @Setter
@@ -43,7 +47,7 @@ public class BillerCallback {
     @Column(name = "payment_id")
     private Long paymentId;
 
-    @Column(name = "external_event_id", length = 100)
+    @Column(name = "external_event_id", length = 100, nullable = false)
     private String externalEventId;
 
     @Column(name = "callback_reference", length = 100, nullable = false)
