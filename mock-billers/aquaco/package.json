@@ -1,0 +1,14 @@
+{
+  "name": "mock-aquaco",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone AquaCo SOAP-style XML mock biller server for PayLink integration testing",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {}
+}
