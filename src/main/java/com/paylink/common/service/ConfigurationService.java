@@ -1,14 +1,19 @@
 package com.paylink.common.service;
 
+import com.paylink.common.exception.ResourceNotFoundException;
+import com.paylink.common.model.Configuration;
 import com.paylink.common.repository.ConfigurationRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 
 @Service
 @RequiredArgsConstructor
+@Transactional(readOnly = true)
 public class ConfigurationService {
 
     public static final String DAILY_LIMIT_BASIC = "DAILY_LIMIT_BASIC";
@@ -26,18 +31,52 @@ public class ConfigurationService {
     private final ConfigurationRepository configurationRepository;
 
     public BigDecimal getDecimal(String key) {
-        throw new UnsupportedOperationException("Not implemented yet");
+        String raw = getString(key);
+        try {
+            return new BigDecimal(raw);
+        } catch (NumberFormatException ex) {
+            throw new IllegalStateException("Invalid decimal value for configuration key '" + key + "': " + raw, ex);
+        }
     }
 
     public int getInt(String key) {
-        throw new UnsupportedOperationException("Not implemented yet");
+        String raw = getString(key);
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException ex) {
+            throw new IllegalStateException("Invalid integer value for configuration key '" + key + "': " + raw, ex);
+        }
     }
 
     public String getString(String key) {
-        throw new UnsupportedOperationException("Not implemented yet");
+        Configuration config = configurationRepository.findByConfigKey(key)
+                .orElseThrow(() -> new ResourceNotFoundException("Configuration key not found: " + key));
+        if (config.getValue() == null || config.getValue().trim().isEmpty()) {
+            throw new IllegalStateException("Configuration key '" + key + "' has a blank value");
+        }
+        return config.getValue().trim();
     }
 
     public List<Integer> getIntList(String key) {
-        throw new UnsupportedOperationException("Not implemented yet");
+        String raw = getString(key);
+        String[] parts = raw.split(",");
+        List<Integer> values = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (trimmed.isEmpty()) {
+                throw new IllegalStateException(
+                        "Invalid integer list for configuration key '" + key + "': " + raw
+                );
+            }
+            try {
+                values.add(Integer.parseInt(trimmed));
+            } catch (NumberFormatException ex) {
+                throw new IllegalStateException(
+                        "Invalid integer element '" + trimmed + "' for configuration key '" + key + "'",
+                        ex
+                );
+            }
+        }
+        return List.copyOf(values);
     }
 }
