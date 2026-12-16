@@ -1,0 +1,27 @@
+sequenceDiagram
+    autonumber
+    participant PS as PaymentService
+    participant DB as PostgreSQL
+    participant KP as KafkaEventPublisher
+    participant K as Kafka
+    participant NL as NotificationKafkaListener
+    participant NS as NotificationService
+    participant SMS as SMS Provider
+    participant PUSH as Push Provider
+
+    PS->>DB: Complete payment and capture held funds
+    PS->>KP: Publish PaymentCompletedEvent
+    KP->>KP: Register afterCommit synchronization
+    PS->>DB: Commit transaction
+    DB-->>KP: afterCommit callback
+    KP->>K: Send PaymentNotificationEvent
+    K-->>NL: Consume (paylink-notifications)
+    NL->>NS: onPaymentCompleted(event)
+    NS->>DB: Persist SMS and PUSH notifications
+    NS->>SMS: Deliver SMS
+    SMS--xNS: Provider outage
+    NS->>DB: Keep SMS PENDING, schedule retry
+    NS->>PUSH: Deliver PUSH
+    PUSH-->>NS: Delivered
+    NS->>DB: Mark PUSH DELIVERED
+    Note over PS,DB: A notification-provider outage cannot roll back the committed payment.

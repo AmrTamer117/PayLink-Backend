@@ -2,11 +2,13 @@ package com.paylink.common.event;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
 import java.util.Objects;
 
 @Component
+@Primary
 @RequiredArgsConstructor
 public class SpringEventPublisher implements DomainEventPublisher {
 

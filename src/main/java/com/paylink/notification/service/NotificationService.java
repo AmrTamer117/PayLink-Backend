@@ -2,6 +2,7 @@ package com.paylink.notification.service;
 
 import com.paylink.common.event.PaymentCompletedEvent;
 import com.paylink.common.event.PaymentFailedEvent;
+import com.paylink.common.event.PaymentNotificationEvent;
 import com.paylink.common.event.PaymentUnknownEvent;
 import com.paylink.common.model.PreferredLanguage;
 import com.paylink.common.service.ConfigurationService;
@@ -17,8 +18,6 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -61,7 +60,27 @@ public class NotificationService {
         this.clock = clock;
     }
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void onPaymentCompleted(PaymentNotificationEvent event) {
+        onPaymentCompleted(new PaymentCompletedEvent(event.paymentRef(), event.customerId(), event.phone(),
+                event.billerName(), event.billAmount(), event.serviceFee(), event.totalAmount(),
+                event.failureReason(), event.preferredLanguage()));
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void onPaymentFailed(PaymentNotificationEvent event) {
+        onPaymentFailed(new PaymentFailedEvent(event.paymentRef(), event.customerId(), event.phone(),
+                event.billerName(), event.billAmount(), event.serviceFee(), event.totalAmount(),
+                event.failureReason(), event.preferredLanguage()));
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void onPaymentUnknown(PaymentNotificationEvent event) {
+        onPaymentUnknown(new PaymentUnknownEvent(event.paymentRef(), event.customerId(), event.phone(),
+                event.billerName(), event.billAmount(), event.serviceFee(), event.totalAmount(),
+                event.failureReason(), event.preferredLanguage()));
+    }
+
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void onPaymentCompleted(PaymentCompletedEvent event) {
         if (event == null) {
@@ -81,7 +100,6 @@ public class NotificationService {
         dispatchPaymentChannels(event.customerId(), TYPE_PAYMENT_COMPLETED, message, language);
     }
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void onPaymentFailed(PaymentFailedEvent event) {
         if (event == null) {
@@ -101,7 +119,6 @@ public class NotificationService {
         dispatchPaymentChannels(event.customerId(), TYPE_PAYMENT_FAILED, message, language);
     }
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void onPaymentUnknown(PaymentUnknownEvent event) {
         if (event == null) {
