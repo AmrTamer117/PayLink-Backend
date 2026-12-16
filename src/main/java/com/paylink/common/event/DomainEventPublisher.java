@@ -7,4 +7,6 @@ public interface DomainEventPublisher {
     void publish(PaymentFailedEvent event);
 
     void publish(PaymentUnknownEvent event);
+
+    void publish(BillerResultReceived event);
 }

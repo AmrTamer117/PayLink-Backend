@@ -24,4 +24,6 @@ public interface BillerRepository extends JpaRepository<Biller, Long> {
     List<Biller> findAllByStatusAndCategoryIgnoreCaseOrderByNameAsc(BillerStatus status, String category);
 
     Optional<Biller> findByIdAndStatus(Long id, BillerStatus status);
+
+    Optional<Biller> findByCodeIgnoreCase(String code);
 }
