@@ -46,4 +46,14 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
             @Param("from") Instant from,
             @Param("to") Instant to
     );
+
+    @Query("SELECT p FROM Payment p WHERE p.state = :state "
+            + "AND p.unknownRetryCount < :maxRetries "
+            + "AND (p.nextRetryAt IS NULL OR p.nextRetryAt <= :now) "
+            + "ORDER BY p.createdAt ASC, p.id ASC")
+    List<Payment> findDueUnknownPayments(
+            @Param("state") PaymentStatus state,
+            @Param("maxRetries") int maxRetries,
+            @Param("now") Instant now
+    );
 }

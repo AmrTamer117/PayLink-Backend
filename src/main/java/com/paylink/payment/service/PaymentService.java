@@ -438,6 +438,59 @@ public class PaymentService {
     }
 
     /**
+     * Records an inconclusive UNKNOWN retry attempt under the per-reference lock and transaction.
+     * Increments {@code unknownRetryCount} and schedules the next retry at an absolute offset from
+     * {@code unknownSince} ({@code T + offset}), or clears {@code nextRetryAt} once all configured
+     * retries are exhausted (leaving the payment {@code UNKNOWN} with funds held for nightly
+     * reconciliation — never auto-refunded).
+     */
+    public void recordInconclusiveUnknownRetry(
+            String paymentRef,
+            List<Integer> retryOffsets,
+            String sanitizedRawResponse
+    ) {
+        if (paymentRef == null || paymentRef.isBlank()) {
+            throw new InvalidRequestException("Payment reference is required");
+        }
+        String trimmedRef = paymentRef.trim();
+        Object stripeLock = resolveLock(resolutionLockStripes, trimmedRef);
+        synchronized (stripeLock) {
+            executeInTransaction(() -> {
+                Payment payment = paymentRepository.findByReference(trimmedRef).orElse(null);
+                if (payment == null || payment.getState() != PaymentStatus.UNKNOWN) {
+                    return null;
+                }
+
+                int maxRetries = (retryOffsets != null) ? retryOffsets.size() : 0;
+                if (maxRetries == 0 || payment.getUnknownRetryCount() >= maxRetries) {
+                    payment.setNextRetryAt(null);
+                    paymentRepository.save(payment);
+                    return null;
+                }
+
+                Instant anchor = resolveUnknownAnchor(payment, retryOffsets);
+                int updatedCount = payment.getUnknownRetryCount() + 1;
+                payment.setUnknownRetryCount(updatedCount);
+
+                String maskedRaw = SensitiveDataMasker.mask(sanitizedRawResponse);
+                if (maskedRaw != null) {
+                    payment.setLastBillerResponse(maskedRaw);
+                }
+
+                if (updatedCount < maxRetries) {
+                    int nextOffsetMinutes = retryOffsets.get(updatedCount);
+                    payment.setNextRetryAt(anchor.plus(Duration.ofMinutes(nextOffsetMinutes)));
+                } else {
+                    payment.setNextRetryAt(null);
+                }
+
+                paymentRepository.save(payment);
+                return null;
+            });
+        }
+    }
+
+    /**
      * Cross-module hook for Reconciliation &amp; reporting: returns all payments created for a biller
      * on the specified {@code Africa/Cairo} business date.
      */
@@ -811,9 +864,11 @@ public class PaymentService {
             String timeoutReason,
             String sanitizedBillerResponse
     ) {
+        Instant unknownAt = clock.instant();
         List<Integer> retryMinutes = configurationService.getIntList(ConfigurationService.UNKNOWN_RETRY_MINUTES);
-        int firstOffset = retryMinutes.isEmpty() ? 1 : retryMinutes.getFirst();
-        Instant firstRetryAt = clock.instant().plus(Duration.ofMinutes(firstOffset));
+        Instant firstRetryAt = (retryMinutes != null && !retryMinutes.isEmpty())
+                ? unknownAt.plus(Duration.ofMinutes(retryMinutes.getFirst()))
+                : null;
         String reason = truncate(
                 (timeoutReason != null && !timeoutReason.isBlank())
                         ? timeoutReason
@@ -822,6 +877,7 @@ public class PaymentService {
         );
 
         payment.setFailureReason(reason);
+        payment.setUnknownSince(unknownAt);
         payment.setUnknownRetryCount(0);
         payment.setNextRetryAt(firstRetryAt);
         Payment unknown = transitionPayment(payment, PaymentStatus.UNKNOWN, reason, sanitizedBillerResponse);
@@ -838,6 +894,25 @@ public class PaymentService {
                 profile.preferredLanguage()
         ));
         return unknown;
+    }
+
+    private Instant resolveUnknownAnchor(Payment payment, List<Integer> retryOffsets) {
+        if (payment.getUnknownSince() != null) {
+            return payment.getUnknownSince();
+        }
+        Instant anchor;
+        if (payment.getUnknownRetryCount() == 0
+                && payment.getNextRetryAt() != null
+                && retryOffsets != null
+                && !retryOffsets.isEmpty()) {
+            anchor = payment.getNextRetryAt().minus(Duration.ofMinutes(retryOffsets.getFirst()));
+        } else if (payment.getCreatedAt() != null) {
+            anchor = payment.getCreatedAt();
+        } else {
+            anchor = clock.instant();
+        }
+        payment.setUnknownSince(anchor);
+        return anchor;
     }
 
     private String checkMandatoryFr18Limits(CustomerProfileDto profile, BigDecimal totalAmount, Instant now) {
