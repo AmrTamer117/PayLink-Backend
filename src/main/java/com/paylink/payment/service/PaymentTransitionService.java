@@ -30,6 +30,16 @@ public class PaymentTransitionService {
 
     @Transactional(noRollbackFor = InvalidStateTransitionException.class)
     public Payment transition(Payment payment, PaymentStatus targetState, String reason) {
+        return transition(payment, targetState, reason, null);
+    }
+
+    @Transactional(noRollbackFor = InvalidStateTransitionException.class)
+    public Payment transition(
+            Payment payment,
+            PaymentStatus targetState,
+            String reason,
+            String billerResponse
+    ) {
         PaymentStatus currentState = payment.getState();
         PaymentState nextState;
         try {
@@ -46,6 +56,7 @@ public class PaymentTransitionService {
                 .toState(nextState.status())
                 .event(TRANSITION_ACTION)
                 .reason(limit(reason))
+                .billerResponse(billerResponse)
                 .transitionedAt(Instant.now())
                 .build();
         savedPayment.getTransitions().add(transition);
