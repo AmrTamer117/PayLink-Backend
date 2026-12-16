@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import com.paylink.biller.exception.CatalogConflictException;
 import com.paylink.biller.exception.CatalogNotFoundException;
@@ -294,6 +295,24 @@ public class CatalogServiceImpl implements CatalogService {
                     "Parent biller for service " + serviceId + " is disabled or unavailable");
         }
         return service;
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<Biller> findBillerById(Long billerId) {
+        if (billerId == null) {
+            return Optional.empty();
+        }
+        return billerRepository.findById(billerId);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<BillerService> findServiceById(Long serviceId) {
+        if (serviceId == null) {
+            return Optional.empty();
+        }
+        return billerServiceRepository.findById(serviceId);
     }
 
     @Override
