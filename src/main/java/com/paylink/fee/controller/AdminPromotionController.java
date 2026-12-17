@@ -1,5 +1,6 @@
 package com.paylink.fee.controller;
 
+import com.paylink.authentication.security.CustomUserDetails;
 import com.paylink.fee.dto.CreatePromotionRequest;
 import com.paylink.fee.dto.PromotionResponse;
 import com.paylink.fee.service.FeeService;
@@ -45,6 +46,9 @@ public class AdminPromotionController {
     private Long resolveUserId(Authentication authentication, Long headerUserId) {
         if (authentication != null && authentication.getPrincipal() != null) {
             Object principal = authentication.getPrincipal();
+            if (principal instanceof CustomUserDetails userDetails) {
+                return userDetails.getUserId();
+            }
             try {
                 Method getId = principal.getClass().getMethod("getId");
                 Object id = getId.invoke(principal);

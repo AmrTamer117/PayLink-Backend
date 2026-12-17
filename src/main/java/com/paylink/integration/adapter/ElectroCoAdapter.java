@@ -187,17 +187,37 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
             if (cols.size() < 7) {
                 throw new InvalidRequestException("Invalid ElectroCo CSV settlement row: " + line);
             }
+            String paymentRef = cols.get(0).trim();
+            if (paymentRef.isBlank()) {
+                throw new InvalidRequestException("Missing payment reference in ElectroCo CSV settlement row");
+            }
+            BigDecimal amount;
+            Instant paidAt;
+            try {
+                amount = parseMoney(cols.get(3).trim());
+                paidAt = Instant.parse(cols.get(6).trim());
+            } catch (RuntimeException ex) {
+                throw new InvalidRequestException("Invalid amount or timestamp in ElectroCo CSV settlement row: "
+                        + line);
+            }
+            if (amount.compareTo(BigDecimal.ZERO) <= 0) {
+                throw new InvalidRequestException("Settlement amount must be positive in ElectroCo CSV row: " + line);
+            }
             BillerResult status = "SUCCESS".equalsIgnoreCase(cols.get(5).trim())
                     ? BillerResult.SUCCESS
                     : BillerResult.FAILED;
             records.add(new SettlementRecord(
                     BILLER_CODE,
-                    cols.get(0).trim(),
+                    paymentRef,
                     cols.get(1).trim(),
+<<<<<<< HEAD
                     piastersToMoney(Long.parseLong(cols.get(3).trim())),
+=======
+                    amount,
+>>>>>>> 4e5c5a09e9ebd5cb77b72c055d90da06bdb98fdf
                     cols.get(4).trim(),
                     status,
-                    Instant.parse(cols.get(6).trim())
+                    paidAt
             ));
         }
         return List.copyOf(records);

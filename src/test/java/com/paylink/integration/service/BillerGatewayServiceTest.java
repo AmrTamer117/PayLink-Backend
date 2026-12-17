@@ -5,7 +5,11 @@ import com.paylink.biller.repository.BillerRepository;
 import com.paylink.common.event.BillerResultReceived;
 import com.paylink.common.event.DomainEventPublisher;
 import com.paylink.common.exception.BillerIntegrationException;
+import com.paylink.common.exception.InvalidRequestException;
+import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.BillerResult;
+import com.paylink.payment.service.BillerResultEventListener;
+import com.paylink.payment.service.PaymentService;
 import com.paylink.integration.adapter.BillerAdapter;
 import com.paylink.integration.dto.BillerInquiryRequest;
 import com.paylink.integration.dto.BillerInquiryResponse;
@@ -28,6 +32,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
@@ -39,11 +44,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -344,6 +354,84 @@ class BillerGatewayServiceTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void gatewayNormalization_HandlesNullRequestsNullResponseRuntimeTimeoutsAndSecretMasking() {
+        assertThatThrownBy(() -> gatewayService.inquire(null)).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> gatewayService.pay(null)).isInstanceOf(InvalidRequestException.class);
+
+        BillerPaymentRequest req = new BillerPaymentRequest(
+                "ELECTROCO", "PAY-NORM", new BigDecimal("50.00"), "EGP", Map.of("meterNumber", "1")
+        );
+        when(adapterFactory.getAdapter("ELECTROCO")).thenReturn(billerAdapter);
+
+        // Adapter returns null -> BILLER_EMPTY_RESPONSE
+        doReturn(null).when(billerAdapter).pay(req);
+        BillerPaymentResponse emptyResp = gatewayService.pay(req);
+        assertThat(emptyResp.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(emptyResp.errorCode()).isEqualTo("BILLER_EMPTY_RESPONSE");
+
+        // Adapter throws RuntimeException wrapping SocketTimeoutException -> TIMEOUT
+        doThrow(new RuntimeException("wrapper", new SocketTimeoutException("read timeout")))
+                .when(billerAdapter).pay(req);
+        BillerPaymentResponse sockTimeout = gatewayService.pay(req);
+        assertThat(sockTimeout.result()).isEqualTo(BillerResult.TIMEOUT);
+        assertThat(sockTimeout.errorCode()).isEqualTo("BILLER_TIMEOUT");
+
+        // Adapter throws RuntimeException wrapping TimeoutException -> TIMEOUT
+        doThrow(new RuntimeException("wrapper", new TimeoutException("timed out")))
+                .when(billerAdapter).pay(req);
+        assertThat(gatewayService.pay(req).result()).isEqualTo(BillerResult.TIMEOUT);
+
+        // Unexpected RuntimeException leaking shared secret -> FAILED with secret masked
+        doThrow(new RuntimeException("Crash with secret " + SHARED_SECRET + " and Bearer top-secret-jwt"))
+                .when(billerAdapter).pay(req);
+        BillerPaymentResponse maskedErr = gatewayService.pay(req);
+        assertThat(maskedErr.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(maskedErr.errorCode()).isEqualTo("BILLER_INTEGRATION_ERROR");
+        assertThat(maskedErr.sanitizedRawResponse())
+                .doesNotContain(SHARED_SECRET)
+                .doesNotContain("top-secret-jwt")
+                .contains("***MASKED***");
+
+        // Domain InvalidRequestException / ResourceNotFoundException propagate untouched
+        doThrow(new InvalidRequestException("bad meter")).when(billerAdapter).pay(req);
+        assertThatThrownBy(() -> gatewayService.pay(req)).isInstanceOf(InvalidRequestException.class);
+    }
+
+    @Test
+    void processTopUpNetCallback_OptionalFieldsMissingAndUnknownPaymentReference_HandledWithout500() {
+        byte[] minimalBody = "{\"reference\":\"PAY-UNKNOWN-999\",\"status\":\"success\",\"timestamp\":\"not-iso\"}"
+                .getBytes(StandardCharsets.UTF_8);
+        String sig = hmacSignatureVerifier.computeHmacSha256Hex(minimalBody, SHARED_SECRET);
+        stubTopUpNetBiller();
+        when(callbackRepository.existsByBillerIdAndCallbackReferenceAndPayloadHashAndProcessingStatus(
+                eq(TOPUPNET_BILLER_ID), eq("PAY-UNKNOWN-999"), any(), eq(CallbackProcessingStatus.PROCESSED)
+        )).thenReturn(false);
+        when(callbackRepository.existsByBillerIdAndCallbackReferenceAndProcessingStatus(
+                TOPUPNET_BILLER_ID, "PAY-UNKNOWN-999", CallbackProcessingStatus.PROCESSED
+        )).thenReturn(false);
+        when(callbackRepository.save(any(BillerCallback.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        CallbackAckResponse ack = gatewayService.processTopUpNetCallback(minimalBody, sig);
+        assertThat(ack.status()).isEqualTo("PROCESSED");
+
+        ArgumentCaptor<BillerResultReceived> captor = ArgumentCaptor.forClass(BillerResultReceived.class);
+        verify(domainEventPublisher).publish(captor.capture());
+        BillerResultReceived emitted = captor.getValue();
+        assertThat(emitted.currency()).isEqualTo("EGP");
+        assertThat(emitted.amount()).isNull();
+
+        // Unknown payment reference handled cleanly by BillerResultEventListener without throwing 500
+        PaymentService mockPaymentService = mock(PaymentService.class);
+        when(mockPaymentService.resolveFromCallbackOrRecon(
+                eq("PAY-UNKNOWN-999"), eq(BillerResult.SUCCESS), any(), any(), any()
+        )).thenThrow(new ResourceNotFoundException("Payment not found: PAY-UNKNOWN-999"));
+        BillerResultEventListener listener = new BillerResultEventListener(mockPaymentService);
+
+        assertThatCode(() -> listener.onBillerResultReceived(emitted)).doesNotThrowAnyException();
+        assertThatCode(() -> listener.onBillerResultReceived(null)).doesNotThrowAnyException();
     }
 
     private void stubTopUpNetBiller() {

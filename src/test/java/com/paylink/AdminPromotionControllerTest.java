@@ -1,5 +1,6 @@
 package com.paylink;
 
+import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.model.AuditLog;
 import com.paylink.common.service.AuditService;
 import com.paylink.fee.dto.CreatePromotionRequest;
@@ -99,7 +100,7 @@ class AdminPromotionControllerTest {
         );
 
         assertThatThrownBy(() -> feeService.createPromotion(invalid, 99L))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(InvalidRequestException.class)
                 .hasMessageContaining("endDate");
     }
 

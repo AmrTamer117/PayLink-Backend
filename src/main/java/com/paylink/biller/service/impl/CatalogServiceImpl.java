@@ -1,5 +1,6 @@
 package com.paylink.biller.service.impl;
 
+import com.paylink.authentication.security.CustomUserDetails;
 import com.paylink.biller.dto.request.CreateBillerRequest;
 import com.paylink.biller.dto.request.CreateServiceRequest;
 import com.paylink.biller.dto.request.InputFieldRequest;
@@ -592,6 +593,9 @@ public class CatalogServiceImpl implements CatalogService {
             return null;
         }
         Object principal = auth.getPrincipal();
+        if (principal instanceof CustomUserDetails userDetails) {
+            return userDetails.getUserId();
+        }
         if (principal instanceof Long id) {
             return id;
         }

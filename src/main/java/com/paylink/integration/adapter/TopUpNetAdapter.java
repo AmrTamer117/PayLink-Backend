@@ -16,6 +16,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -155,15 +156,32 @@ public class TopUpNetAdapter extends AbstractHttpBillerAdapter {
             return List.of();
         }
         JsonNode root = tryParseJson(rawContent);
-        if (root == null) {
+        if (root == null || !root.isObject()) {
             throw new InvalidRequestException("Invalid TopUpNet JSON settlement file");
         }
-        JsonNode transactions = root.path("transactions");
-        if (!transactions.isArray()) {
-            return List.of();
+        JsonNode transactions = root.get("transactions");
+        if (transactions == null || !transactions.isArray()) {
+            throw new InvalidRequestException("Invalid TopUpNet JSON settlement file: missing transactions array");
         }
         List<SettlementRecord> records = new ArrayList<>();
         for (JsonNode tx : transactions) {
+            String reference = tx.path("reference").asString("").trim();
+            if (reference.isBlank()) {
+                throw new InvalidRequestException("Missing reference in TopUpNet JSON settlement record");
+            }
+            String rawAmount = tx.path("amount").asString("").trim();
+            if (rawAmount.isBlank()) {
+                throw new InvalidRequestException("Missing amount in TopUpNet JSON settlement record");
+            }
+            BigDecimal amount;
+            try {
+                amount = parseMoney(rawAmount);
+            } catch (NumberFormatException ex) {
+                throw new InvalidRequestException("Invalid amount in TopUpNet JSON settlement record: " + rawAmount);
+            }
+            if (amount.compareTo(BigDecimal.ZERO) <= 0) {
+                throw new InvalidRequestException("Settlement amount must be positive: " + rawAmount);
+            }
             BillerResult status = "success".equalsIgnoreCase(tx.path("status").asString(""))
                     ? BillerResult.SUCCESS
                     : BillerResult.FAILED;
@@ -172,9 +190,9 @@ public class TopUpNetAdapter extends AbstractHttpBillerAdapter {
                     : tx.path("acceptedAt").asString("");
             records.add(new SettlementRecord(
                     BILLER_CODE,
-                    tx.path("reference").asString(""),
+                    reference,
                     tx.path("billerReference").asString(""),
-                    parseMoney(tx.path("amount").asString("0.00")),
+                    amount,
                     tx.path("currency").asString("EGP"),
                     status,
                     parseInstantOrNow(ts)
