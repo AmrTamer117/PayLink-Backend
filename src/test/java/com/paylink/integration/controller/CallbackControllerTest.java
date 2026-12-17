@@ -335,6 +335,88 @@ class CallbackControllerTest {
         assertThat(op.summary()).isNotBlank();
     }
 
+    @Test
+    void handleTopUpNetCallback_BlankSignatureTamperedPayloadAndWrongSecret_Return401InvalidSignature()
+            throws Exception {
+        String body = samplePayload("TUN-EVT-200", "PAY-TUN-200", "success");
+        String validSig = sign(body);
+
+        // Blank signature header
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", "   ")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+
+        // Tampered payload (amount altered after signing)
+        String tamperedBody = body.replace("\"50.00\"", "\"500.00\"");
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", validSig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(tamperedBody))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+
+        // Signed with wrong secret
+        String wrongSecretSig = hmacSignatureVerifier.computeHmacSha256Hex(
+                body.getBytes(StandardCharsets.UTF_8), "completely-wrong-secret"
+        );
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", wrongSecretSig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_SIGNATURE"));
+
+        assertThat(persistedCallbacks)
+                .hasSize(3)
+                .allSatisfy(cb -> assertThat(cb.getProcessingStatus())
+                        .isEqualTo(CallbackProcessingStatus.INVALID_SIGNATURE));
+        verify(domainEventPublisher, never()).publish(any(BillerResultReceived.class));
+    }
+
+    @Test
+    void handleTopUpNetCallback_Sha256PrefixedValidSignatureAndInvalidPayloadFields_HandledCleanly()
+            throws Exception {
+        // sha256= prefixed valid signature succeeds
+        String body = samplePayload("TUN-EVT-201", "PAY-TUN-201", "success");
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", "sha256=" + sign(body))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PROCESSED"));
+
+        // Valid HMAC but missing reference -> 400
+        String missingRef = "{\"eventId\":\"E1\",\"status\":\"success\"}";
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", sign(missingRef))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(missingRef))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_REQUEST"));
+
+        // Valid HMAC but unsupported status -> 400
+        String badStatus = samplePayload("TUN-EVT-202", "PAY-TUN-202", "pending");
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", sign(badStatus))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(badStatus))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_REQUEST"));
+
+        // Valid HMAC but invalid decimal amount -> 400
+        String badAmount = samplePayload("TUN-EVT-203", "PAY-TUN-203", "success")
+                .replace("\"50.00\"", "\"not-a-number\"");
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", sign(badAmount))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(badAmount))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_REQUEST"));
+    }
+
     private String sign(String body) {
         return hmacSignatureVerifier.computeHmacSha256Hex(body.getBytes(StandardCharsets.UTF_8), SHARED_SECRET);
     }

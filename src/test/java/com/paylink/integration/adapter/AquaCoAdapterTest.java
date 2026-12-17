@@ -3,6 +3,8 @@ package com.paylink.integration.adapter;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.paylink.common.exception.BillerIntegrationException;
+import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.BillerResult;
 import com.paylink.common.service.ConfigurationService;
@@ -351,6 +353,187 @@ class AquaCoAdapterTest {
                 .containsIgnoringCase("not found")
                 .doesNotContain("<")
                 .doesNotContain(">");
+    }
+
+    @Test
+    void pay_AllSoapXmlErrorCodeMappingsAndFaultWithoutDetail_NormalizeWithoutLeakingRawXml() {
+        Map<String, String> codeToExpectedPhrase = Map.of(
+                "AQ_ERR_SUBSCRIBER_NOT_FOUND", "subscriber account",
+                "AQ_ERR_INVALID_REQUEST", "Invalid water bill",
+                "AQ_ERR_MALFORMED_XML", "payment request format",
+                "AQ_ERR_UNSUPPORTED_OPERATION", "payment request format",
+                "AQ_ERR_INTERNAL", "temporarily unable",
+                "AQ_ERR_ALREADY_PAID", "declined the water bill"
+        );
+
+        server.createContext("/aquaco/ws", exchange -> {
+            String reqXml = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            for (String code : codeToExpectedPhrase.keySet()) {
+                if (reqXml.contains(code)) {
+                    String fault = """
+                            <?xml version="1.0" encoding="UTF-8"?>
+                            <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:aq="http://aquaco.eg/ws/v1">
+                              <soap:Body>
+                                <soap:Fault>
+                                  <faultcode>soap:Client</faultcode>
+                                  <detail><aq:AquaCoFault><aq:ErrorCode>%s</aq:ErrorCode></aq:AquaCoFault></detail>
+                                </soap:Fault>
+                              </soap:Body>
+                            </soap:Envelope>
+                            """.formatted(code);
+                    sendXml(exchange, 422, fault);
+                    return;
+                }
+            }
+            if (reqXml.contains("NO_DETAIL_FAULT")) {
+                sendXml(exchange, 500, """
+                        <?xml version="1.0" encoding="UTF-8"?>
+                        <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+                          <soap:Body><soap:Fault><faultstring>Server error</faultstring></soap:Fault></soap:Body>
+                        </soap:Envelope>
+                        """);
+            } else if (reqXml.contains("EMPTY_BODY")) {
+                sendXml(exchange, 502, "");
+            } else {
+                sendXml(exchange, 200, """
+                        <?xml version="1.0" encoding="UTF-8"?>
+                        <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:aq="http://aquaco.eg/ws/v1">
+                          <soap:Body>
+                            <aq:WaterBillPaymentResponse>
+                              <aq:PaymentOutcome>PENDING_REVIEW</aq:PaymentOutcome>
+                            </aq:WaterBillPaymentResponse>
+                          </soap:Body>
+                        </soap:Envelope>
+                        """);
+            }
+        });
+
+        for (Map.Entry<String, String> entry : codeToExpectedPhrase.entrySet()) {
+            BillerPaymentResponse res = adapter.pay(new BillerPaymentRequest(
+                    "AQUACO", "PAY-" + entry.getKey(), new BigDecimal("100.00"), "EGP",
+                    Map.of("subscriberNumber", "WTR-1")
+            ));
+            assertThat(res.result()).isEqualTo(BillerResult.FAILED);
+            assertThat(res.errorCode()).isEqualTo(entry.getKey());
+            assertThat(res.failureReason())
+                    .containsIgnoringCase(entry.getValue())
+                    .doesNotContain("<")
+                    .doesNotContain(">");
+        }
+
+        // SOAP Fault without <detail>/<ErrorCode> node
+        BillerPaymentResponse noDetail = adapter.pay(new BillerPaymentRequest(
+                "AQUACO", "NO_DETAIL_FAULT", new BigDecimal("100.00"), "EGP", Map.of("subscriberNumber", "WTR-1")
+        ));
+        assertThat(noDetail.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(noDetail.errorCode()).isEqualTo("HTTP_500");
+        assertThat(noDetail.failureReason()).doesNotContain("<");
+
+        // Empty body -> malformed XML handled cleanly
+        BillerPaymentResponse emptyBody = adapter.pay(new BillerPaymentRequest(
+                "AQUACO", "EMPTY_BODY", new BigDecimal("100.00"), "EGP", Map.of("subscriberNumber", "WTR-1")
+        ));
+        assertThat(emptyBody.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(emptyBody.errorCode()).isEqualTo("AQ_ERR_MALFORMED_RESPONSE");
+
+        // 200 OK with non-CONFIRMED outcome -> AQ_ERR_UNCONFIRMED
+        BillerPaymentResponse unconfirmed = adapter.pay(new BillerPaymentRequest(
+                "AQUACO", "PAY-UNCONFIRMED", new BigDecimal("100.00"), "EGP", Map.of("subscriberNumber", "WTR-1")
+        ));
+        assertThat(unconfirmed.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(unconfirmed.errorCode()).isEqualTo("AQ_ERR_UNCONFIRMED");
+    }
+
+    @Test
+    void inquire_Non404FaultTimeoutIoErrorAndValidationGuards_HandleAllEdgeCases() {
+        assertThatThrownBy(() -> adapter.inquire(null)).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.inquire(new BillerInquiryRequest("AQUACO", Map.of())))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.pay(new BillerPaymentRequest(
+                "AQUACO", "PAY-NO-SUB", new BigDecimal("10.00"), "EGP", Map.of()
+        ))).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.queryStatus("  ")).isInstanceOf(InvalidRequestException.class);
+
+        when(configurationService.getInt(ConfigurationService.BILLER_TIMEOUT_SECONDS)).thenReturn(1);
+        server.createContext("/aquaco/ws", exchange -> {
+            String req = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (req.contains("SLOW_SUB")) {
+                try {
+                    Thread.sleep(2200L);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                sendXml(exchange, 200, "<soap:Envelope/>");
+            } else {
+                sendXml(exchange, 500, """
+                        <?xml version="1.0" encoding="UTF-8"?>
+                        <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:aq="http://aquaco.eg/ws/v1">
+                          <soap:Body><soap:Fault><detail><aq:AquaCoFault>
+                            <aq:ErrorCode>AQ_ERR_INTERNAL</aq:ErrorCode>
+                          </aq:AquaCoFault></detail></soap:Fault></soap:Body>
+                        </soap:Envelope>
+                        """);
+            }
+        });
+
+        // Non-404 fault + XML special char escaping
+        assertThatThrownBy(() -> adapter.inquire(
+                new BillerInquiryRequest("AQUACO", Map.of("subscriberNumber", "WTR&1<2>\"'"))
+        )).isInstanceOf(BillerIntegrationException.class);
+
+        // Inquiry timeout
+        assertThatThrownBy(() -> adapter.inquire(
+                new BillerInquiryRequest("AQUACO", Map.of("subscriberNumber", "SLOW_SUB"))
+        )).isInstanceOf(BillerIntegrationException.class).hasMessageContaining("timed out");
+
+        // Network IO error after server stops
+        server.stop(0);
+        server = null;
+        assertThatThrownBy(() -> adapter.inquire(
+                new BillerInquiryRequest("AQUACO", Map.of("subscriberNumber", "WTR-1"))
+        )).isInstanceOf(BillerIntegrationException.class);
+        BillerPaymentResponse ioPay = adapter.pay(new BillerPaymentRequest(
+                "AQUACO", "PAY-AQ-IO", new BigDecimal("50.00"), "EGP", Map.of("subscriberNumber", "WTR-1")
+        ));
+        assertThat(ioPay.result()).isEqualTo(BillerResult.TIMEOUT);
+    }
+
+    @Test
+    void parseSettlementFile_EdgeCasesFailedOutcomeMalformedAndInvalidRecords_HandledCleanly() {
+        assertThat(adapter.parseSettlementFile("  ")).isEmpty();
+
+        String failedTxXml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <AquaCoSettlementReport>
+                  <Transactions>
+                    <Transaction>
+                      <ExternalTxnId>PAY-AQ-FAIL</ExternalTxnId>
+                      <PaidAmount>120.50</PaidAmount>
+                      <PaymentOutcome>REJECTED</PaymentOutcome>
+                    </Transaction>
+                  </Transactions>
+                </AquaCoSettlementReport>
+                """;
+        List<SettlementRecord> records = adapter.parseSettlementFile(failedTxXml);
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).status()).isEqualTo(BillerResult.FAILED);
+        assertThat(records.get(0).currency()).isEqualTo("EGP");
+
+        assertThatThrownBy(() -> adapter.parseSettlementFile("<WrongRoot/>"))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile("<unclosed>"))
+                .isInstanceOf(BillerIntegrationException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                "<AquaCoSettlementReport><Transaction><PaidAmount>10.00</PaidAmount></Transaction></AquaCoSettlementReport>"
+        )).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                "<AquaCoSettlementReport><Transaction><ExternalTxnId>PAY-1</ExternalTxnId>"
+                        + "<PaidAmount>not-decimal</PaidAmount></Transaction></AquaCoSettlementReport>"
+        )).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                "<AquaCoSettlementReport><Transaction><ExternalTxnId>PAY-1</ExternalTxnId>"
+                        + "<PaidAmount>-5.00</PaidAmount></Transaction></AquaCoSettlementReport>"
+        )).isInstanceOf(InvalidRequestException.class);
     }
 
     private void sendXml(HttpExchange exchange, int status, String body) throws IOException {

@@ -134,7 +134,20 @@ class BillerAdapterFactoryTest {
         assertThat(verifier.verify(body, secret, "0".repeat(64))).isFalse();
         assertThat(verifier.verify(body, secret, null)).isFalse();
         assertThat(verifier.verify(body, secret, "")).isFalse();
+        assertThat(verifier.verify(body, secret, "sha256=" + validSig)).isTrue();
+        assertThat(verifier.verify(null, secret, validSig)).isFalse();
+        assertThat(verifier.verify(body, "", validSig)).isFalse();
         assertThat(verifier.sha256Hex(body)).hasSize(64);
+        assertThat(verifier.sha256Hex(null)).hasSize(64);
+
+        assertThatThrownBy(() -> verifier.computeHmacSha256Hex(null, secret))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> verifier.computeHmacSha256Hex(body, ""))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Blank billerCode on adapter fails fast on factory construction
+        assertThatThrownBy(() -> new BillerAdapterFactory(List.of(stubAdapter("  "))))
+                .isInstanceOf(IllegalStateException.class);
     }
 
     @Configuration

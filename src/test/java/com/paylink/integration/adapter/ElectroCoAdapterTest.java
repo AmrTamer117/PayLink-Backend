@@ -1,6 +1,7 @@
 package com.paylink.integration.adapter;
 
 import com.paylink.common.exception.BillerIntegrationException;
+import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.BillerResult;
 import com.paylink.common.service.ConfigurationService;
@@ -261,6 +262,106 @@ class ElectroCoAdapterTest {
         String headerOnly = "reference,biller_reference,meter_number,amount,currency,status,paid_at\n";
 
         assertThat(adapter.parseSettlementFile(headerOnly)).isEmpty();
+        assertThat(adapter.parseSettlementFile("  ")).isEmpty();
+    }
+
+    @Test
+    void parseSettlementFile_QuotedFieldsFailedStatusAndMalformedRows_ValidatedCorrectly() {
+        String csv = "reference,biller_reference,meter_number,amount,currency,status,paid_at\n"
+                + "\n"
+                + "\"PAY-ELC-Q1\",\"ELC-\"\"01\"\"\",10000001,250.00,EGP,FAILED,2026-12-16T18:00:00Z\n";
+        List<SettlementRecord> parsed = adapter.parseSettlementFile(csv);
+        assertThat(parsed).hasSize(1);
+        assertThat(parsed.get(0).billerReference()).isEqualTo("ELC-\"01\"");
+        assertThat(parsed.get(0).status()).isEqualTo(BillerResult.FAILED);
+
+        assertThatThrownBy(() -> adapter.parseSettlementFile("ONLY,THREE,COLS"))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                ",ELC-1,10000001,100.00,EGP,SUCCESS,2026-12-16T18:00:00Z"))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                "PAY-1,ELC-1,10000001,-10.00,EGP,SUCCESS,2026-12-16T18:00:00Z"))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                "PAY-1,ELC-1,10000001,abc,EGP,SUCCESS,2026-12-16T18:00:00Z"))
+                .isInstanceOf(InvalidRequestException.class);
+    }
+
+    @Test
+    void payAndInquire_MeterNotFoundNonSuccess2xxTimeoutIoAndValidationGuards_WorkCleanly() {
+        ElectroCoAdapter trailingSlashAdapter = new ElectroCoAdapter(
+                configurationService, new ObjectMapper(), "http://127.0.0.1:" + server.getAddress().getPort() + "/"
+        );
+
+        // AbstractHttpBillerAdapter & ElectroCo validation guards
+        assertThatThrownBy(() -> trailingSlashAdapter.inquire(null)).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> trailingSlashAdapter.inquire(new BillerInquiryRequest("ELECTROCO", Map.of())))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> trailingSlashAdapter.pay(null)).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> trailingSlashAdapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "  ", new BigDecimal("10.00"), "EGP", Map.of("meterNumber", "1")
+        ))).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> trailingSlashAdapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-0", BigDecimal.ZERO, "EGP", Map.of("meterNumber", "1")
+        ))).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> trailingSlashAdapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-NOMETER", new BigDecimal("10.00"), "EGP", Map.of()
+        ))).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> trailingSlashAdapter.queryStatus("   ")).isInstanceOf(InvalidRequestException.class);
+
+        server.createContext("/api/v1/payments", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (body.contains("PAY-NOTFOUND")) {
+                sendJson(exchange, 404, "{\"error\":\"METER_NOT_FOUND\"}");
+            } else if (body.contains("PAY-NONJSON")) {
+                sendJson(exchange, 502, "<html>bad gateway</html>");
+            } else {
+                sendJson(exchange, 200, "{\"status\":\"DECLINED\",\"billerReference\":\"\",\"paidAt\":\"bad-ts\"}");
+            }
+        });
+        server.createContext("/api/v1/bills/SLOW_METER", exchange -> {
+            try {
+                Thread.sleep(2200L);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            sendJson(exchange, 200, "{}");
+        });
+
+        BillerPaymentResponse meterNotFound = trailingSlashAdapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-NOTFOUND", new BigDecimal("100.00"), "EGP", Map.of("meterNumber", "1")
+        ));
+        assertThat(meterNotFound.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(meterNotFound.failureReason()).containsIgnoringCase("meter number");
+
+        BillerPaymentResponse nonJson = trailingSlashAdapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-NONJSON", new BigDecimal("100.00"), "EGP", Map.of("meterNumber", "1")
+        ));
+        assertThat(nonJson.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(nonJson.errorCode()).isEqualTo("HTTP_502");
+
+        BillerPaymentResponse declined200 = trailingSlashAdapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-DECLINED", new BigDecimal("100.00"), "EGP", Map.of("meterNumber", "1")
+        ));
+        assertThat(declined200.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(declined200.errorCode()).isEqualTo("ELECTROCO_PAYMENT_REJECTED");
+
+        when(configurationService.getInt(ConfigurationService.BILLER_TIMEOUT_SECONDS)).thenReturn(1);
+        assertThatThrownBy(() -> trailingSlashAdapter.inquire(
+                new BillerInquiryRequest("ELECTROCO", Map.of("meterNumber", "SLOW_METER"))
+        )).isInstanceOf(BillerIntegrationException.class).hasMessageContaining("timed out");
+
+        // Network IO errors after server stops
+        server.stop(0);
+        server = null;
+        assertThatThrownBy(() -> trailingSlashAdapter.inquire(
+                new BillerInquiryRequest("ELECTROCO", Map.of("meterNumber", "10000001"))
+        )).isInstanceOf(BillerIntegrationException.class);
+        BillerPaymentResponse ioPay = trailingSlashAdapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-IO", new BigDecimal("50.00"), "EGP", Map.of("meterNumber", "10000001")
+        ));
+        assertThat(ioPay.result()).isEqualTo(BillerResult.TIMEOUT);
     }
 
     private void sendJson(HttpExchange exchange, int status, String body) throws IOException {
