@@ -2,7 +2,7 @@
 
 on:
   push:
-    branches: [ main, "feat/**", "fix/**", "docs/**" ]
+    branches: [ main, "feat/**", "fix/**", "docs/**", "test/**" ]
   pull_request:
     branches: [ main ]
 
@@ -42,9 +42,29 @@ jobs:
       - name: Run Checkstyle Linter
         run: ./mvnw checkstyle:check
 
-      - name: Build and Run JUnit Tests
+      - name: Build, Test, and Enforce JaCoCo Coverage Gate
         env:
           SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/paylink
           SPRING_DATASOURCE_USERNAME: paylink
           SPRING_DATASOURCE_PASSWORD: paylink
         run: ./mvnw clean verify
+
+      - name: Upload JaCoCo Coverage Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-coverage-report
+          path: target/site/jacoco
+          if-no-files-found: warn
+
+      - name: Build PayLink Backend Docker Image
+        run: docker build -t paylink-backend:latest .
+
+      - name: Build Mock ElectroCo Docker Image
+        run: docker build -t paylink-mock-electroco:latest ./mock-billers/electroco
+
+      - name: Build Mock AquaCo Docker Image
+        run: docker build -t paylink-mock-aquaco:latest ./mock-billers/aquaco
+
+      - name: Build Mock TopUpNet Docker Image
+        run: docker build -t paylink-mock-topupnet:latest ./mock-billers/topupnet
