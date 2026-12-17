@@ -211,10 +211,14 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
                     paymentRef,
                     cols.get(1).trim(),
 <<<<<<< HEAD
+<<<<<<< HEAD
                     piastersToMoney(Long.parseLong(cols.get(3).trim())),
 =======
                     amount,
 >>>>>>> 4e5c5a09e9ebd5cb77b72c055d90da06bdb98fdf
+=======
+                    piastersToMoney(Long.parseLong(cols.get(3).trim())),
+>>>>>>> 863861aa5ec949f3060d5f98a335a4d751c6eaea
                     cols.get(4).trim(),
                     status,
                     paidAt
