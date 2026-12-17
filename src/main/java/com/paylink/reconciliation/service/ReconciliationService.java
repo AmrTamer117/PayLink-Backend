@@ -38,11 +38,13 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.LocalDate;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -55,6 +57,8 @@ import java.util.concurrent.CompletableFuture;
 public class ReconciliationService {
 
     public static final String DISCREPANCY_STATUS_MISMATCH = "STATUS_MISMATCH";
+    public static final String DISCREPANCY_AMOUNT_MISMATCH = "AMOUNT_MISMATCH";
+    public static final String DISCREPANCY_MISSING_IN_PAYLINK = "MISSING_IN_PAYLINK";
 
     private static final int MAX_FILE_TYPE_LENGTH = 20;
     private static final int MAX_FILE_NAME_LENGTH = 255;
@@ -180,6 +184,64 @@ public class ReconciliationService {
     }
 
     /**
+     * Records a missing settlement file for a biller and business date with status
+     * {@link SettlementFileStatus#MISSING}, publishing no Kafka event and making zero payment
+     * or wallet mutations.
+     */
+    @Transactional
+    public SettlementFile recordMissingSettlement(Long billerId, LocalDate businessDate, String reason) {
+        if (billerId == null) {
+            throw new InvalidRequestException("billerId is required");
+        }
+        if (businessDate == null) {
+            throw new InvalidRequestException("businessDate is required");
+        }
+
+        Biller biller = catalogService.getActiveBiller(billerId);
+        String resolvedFileType = resolveFileType(null, biller.getCode());
+        String resolvedFileName = resolveFileName(null, biller.getCode(), businessDate);
+        String errorMessage = truncate(
+                (reason != null && !reason.isBlank())
+                        ? reason.trim()
+                        : "Settlement file missing for biller " + biller.getCode() + " on " + businessDate,
+                MAX_ERROR_LENGTH
+        );
+
+        SettlementFile settlementFile = settlementFileRepository
+                .findByBillerIdAndBusinessDate(biller.getId(), businessDate)
+                .orElseGet(() -> SettlementFile.builder()
+                        .billerId(biller.getId())
+                        .businessDate(businessDate)
+                        .build());
+
+        settlementFile.setFileType(resolvedFileType);
+        settlementFile.setFileName(resolvedFileName);
+        settlementFile.setChecksum(null);
+        settlementFile.setStatus(SettlementFileStatus.MISSING);
+        settlementFile.setRecordCount(0);
+        settlementFile.setErrorMessage(errorMessage);
+        settlementFile.setProcessedAt(clock.instant());
+        SettlementFile savedFile = settlementFileRepository.save(settlementFile);
+
+        auditService.record(
+                null,
+                "SETTLEMENT_FILE_MISSING",
+                "SETTLEMENT_FILE",
+                savedFile.getId(),
+                null,
+                Map.of(
+                        "billerId", biller.getId(),
+                        "businessDate", businessDate.toString(),
+                        "status", SettlementFileStatus.MISSING.name()
+                ),
+                errorMessage
+        );
+        log.warn("Missing settlement file recorded for biller={} date={}: {}",
+                biller.getCode(), businessDate, errorMessage);
+        return savedFile;
+    }
+
+    /**
      * Reconciles a persisted {@link SettlementFile} against PayLink payments for that biller and
      * business date strictly via {@link PaymentService} public methods.
      *
@@ -207,9 +269,10 @@ public class ReconciliationService {
             log.warn("SettlementFile id={} not found; skipping reconciliation event", event.settlementFileId());
             return null;
         }
-        if (settlementFile.getStatus() == SettlementFileStatus.FAILED) {
-            log.warn("SettlementFile id={} is marked FAILED (OQ-59); skipping reconciliation",
-                    settlementFile.getId());
+        if (settlementFile.getStatus() == SettlementFileStatus.FAILED
+                || settlementFile.getStatus() == SettlementFileStatus.MISSING) {
+            log.warn("SettlementFile id={} is marked {}; skipping reconciliation",
+                    settlementFile.getId(), settlementFile.getStatus());
             return null;
         }
 
@@ -231,8 +294,10 @@ public class ReconciliationService {
         int matchedCount = 0;
         int mismatchCount = 0;
         int missingCount = 0;
+        Set<String> seenPaymentRefs = new HashSet<>();
 
         for (PaymentResponse payment : payments) {
+            seenPaymentRefs.add(payment.reference());
             SettlementRecord paidRecord = paidRecordsByRef.get(payment.reference());
             PaymentStatus state = payment.state();
 
@@ -257,10 +322,24 @@ public class ReconciliationService {
                 missingCount++;
             } else if ((state == PaymentStatus.FAILED || state == PaymentStatus.REFUNDED)
                     && paidRecord != null) {
-                flagStatusMismatchIfAbsent(report, payment, paidRecord);
+                flagDiscrepancyIfAbsent(report, payment, paidRecord, DISCREPANCY_STATUS_MISMATCH);
                 mismatchCount++;
             } else if (state == PaymentStatus.COMPLETED && paidRecord != null) {
-                matchedCount++;
+                if (payment.billAmount() != null
+                        && paidRecord.amount() != null
+                        && payment.billAmount().compareTo(paidRecord.amount()) != 0) {
+                    flagDiscrepancyIfAbsent(report, payment, paidRecord, DISCREPANCY_AMOUNT_MISMATCH);
+                    mismatchCount++;
+                } else {
+                    matchedCount++;
+                }
+            }
+        }
+
+        for (Map.Entry<String, SettlementRecord> entry : paidRecordsByRef.entrySet()) {
+            if (!seenPaymentRefs.contains(entry.getKey())) {
+                flagMissingInPayLinkIfAbsent(report, entry.getValue());
+                mismatchCount++;
             }
         }
 
@@ -369,13 +448,14 @@ public class ReconciliationService {
         return ReconciliationItemResponse.from(saved);
     }
 
-    private void flagStatusMismatchIfAbsent(
+    private void flagDiscrepancyIfAbsent(
             ReconciliationReport report,
             PaymentResponse payment,
-            SettlementRecord paidRecord
+            SettlementRecord paidRecord,
+            String discrepancyType
     ) {
         boolean exists = reconciliationItemRepository.existsByReportIdAndPaymentReferenceAndDiscrepancyType(
-                report.getId(), payment.reference(), DISCREPANCY_STATUS_MISMATCH
+                report.getId(), payment.reference(), discrepancyType
         );
         if (exists) {
             return;
@@ -389,7 +469,31 @@ public class ReconciliationService {
                 .billerStatus(paidRecord.status().name())
                 .internalAmount(payment.billAmount())
                 .billerAmount(paidRecord.amount())
-                .discrepancyType(DISCREPANCY_STATUS_MISMATCH)
+                .discrepancyType(discrepancyType)
+                .billerRecord(toBillerRecordMap(paidRecord))
+                .reviewStatus(ReviewStatus.OPEN)
+                .build();
+        reconciliationItemRepository.save(item);
+    }
+
+    private void flagMissingInPayLinkIfAbsent(ReconciliationReport report, SettlementRecord paidRecord) {
+        String ref = paidRecord.paymentReference().trim();
+        boolean exists = reconciliationItemRepository.existsByReportIdAndPaymentReferenceAndDiscrepancyType(
+                report.getId(), ref, DISCREPANCY_MISSING_IN_PAYLINK
+        );
+        if (exists) {
+            return;
+        }
+        ReconciliationItem item = ReconciliationItem.builder()
+                .report(report)
+                .paymentId(null)
+                .paymentReference(ref)
+                .billerReference(truncate(paidRecord.billerReference(), MAX_BILLER_REF_LENGTH))
+                .internalStatus("NOT_FOUND")
+                .billerStatus(paidRecord.status().name())
+                .internalAmount(null)
+                .billerAmount(paidRecord.amount())
+                .discrepancyType(DISCREPANCY_MISSING_IN_PAYLINK)
                 .billerRecord(toBillerRecordMap(paidRecord))
                 .reviewStatus(ReviewStatus.OPEN)
                 .build();
