@@ -12,6 +12,7 @@ import com.paylink.integration.dto.BillerPaymentResponse;
 import com.paylink.integration.dto.SettlementRecord;
 import com.paylink.integration.util.SensitiveDataMasker;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
@@ -45,11 +46,21 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
     private static final String HMAC_ALGORITHM = "HmacSHA256";
     private static final String SIGNATURE_HEADER = "X-ElectroCo-Signature";
     private static final String TIMESTAMP_HEADER = "X-ElectroCo-Timestamp";
+    private static final String DEFAULT_SHARED_SECRET = "dev-only-electroco-local-secret";
     private static final BigDecimal PIASTERS_PER_EGP = BigDecimal.valueOf(100);
 
     private final ObjectMapper objectMapper;
     private final String sharedSecret;
 
+    public ElectroCoAdapter(
+            ConfigurationService configurationService,
+            ObjectMapper objectMapper,
+            String baseUrl
+    ) {
+        this(configurationService, objectMapper, baseUrl, DEFAULT_SHARED_SECRET);
+    }
+
+    @Autowired
     public ElectroCoAdapter(
             ConfigurationService configurationService,
             ObjectMapper objectMapper,
@@ -172,6 +183,7 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
         List<SettlementRecord> records = new ArrayList<>();
         String[] lines = rawContent.split("\\r?\\n");
         boolean headerSkipped = false;
+        boolean v1DecimalHeader = false;
         for (String line : lines) {
             if (line == null || line.isBlank()) {
                 continue;
@@ -179,7 +191,11 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
             if (!headerSkipped) {
                 headerSkipped = true;
                 String lower = line.toLowerCase();
-                if (lower.startsWith("tx_ref,") || lower.startsWith("reference,")) {
+                if (lower.startsWith("tx_ref,")) {
+                    continue;
+                }
+                if (lower.startsWith("reference,")) {
+                    v1DecimalHeader = true;
                     continue;
                 }
             }
@@ -194,7 +210,8 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
             BigDecimal amount;
             Instant paidAt;
             try {
-                amount = parseMoney(cols.get(3).trim());
+                String rawAmount = cols.get(3).trim();
+                amount = parseSettlementAmount(rawAmount, v1DecimalHeader);
                 paidAt = Instant.parse(cols.get(6).trim());
             } catch (RuntimeException ex) {
                 throw new InvalidRequestException("Invalid amount or timestamp in ElectroCo CSV settlement row: "
@@ -210,21 +227,20 @@ public class ElectroCoAdapter extends AbstractHttpBillerAdapter {
                     BILLER_CODE,
                     paymentRef,
                     cols.get(1).trim(),
-<<<<<<< HEAD
-<<<<<<< HEAD
-                    piastersToMoney(Long.parseLong(cols.get(3).trim())),
-=======
                     amount,
->>>>>>> 4e5c5a09e9ebd5cb77b72c055d90da06bdb98fdf
-=======
-                    piastersToMoney(Long.parseLong(cols.get(3).trim())),
->>>>>>> 863861aa5ec949f3060d5f98a335a4d751c6eaea
                     cols.get(4).trim(),
                     status,
                     paidAt
             ));
         }
         return List.copyOf(records);
+    }
+
+    private BigDecimal parseSettlementAmount(String rawAmount, boolean v1DecimalHeader) {
+        if (v1DecimalHeader || rawAmount.contains(".")) {
+            return parseMoney(rawAmount);
+        }
+        return piastersToMoney(Long.parseLong(rawAmount));
     }
 
     private void applySignatureHeaders(HttpRequest.Builder builder, String method, String path, String rawBody) {
