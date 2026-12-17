@@ -152,7 +152,7 @@ class BillerAdapterFactoryTest {
 
         @Bean
         ElectroCoAdapter electroCoAdapter(ConfigurationService cfg, ObjectMapper mapper) {
-            return new ElectroCoAdapter(cfg, mapper, "http://localhost:8081");
+            return new ElectroCoAdapter(cfg, mapper, "http://localhost:8081", "test-electroco-secret");
         }
 
         @Bean

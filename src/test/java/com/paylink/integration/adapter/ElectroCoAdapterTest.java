@@ -1,5 +1,9 @@
 package com.paylink.integration.adapter;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.security.GeneralSecurityException;
+import java.util.HexFormat;
 import com.paylink.common.exception.BillerIntegrationException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.BillerResult;
@@ -37,6 +41,8 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class ElectroCoAdapterTest {
 
+    private static final String TEST_SECRET = "test-electroco-secret";
+
     @Mock
     private ConfigurationService configurationService;
 
@@ -50,7 +56,7 @@ class ElectroCoAdapterTest {
         server.start();
         String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
         lenient().when(configurationService.getInt(ConfigurationService.BILLER_TIMEOUT_SECONDS)).thenReturn(5);
-        adapter = new ElectroCoAdapter(configurationService, new ObjectMapper(), baseUrl);
+        adapter = new ElectroCoAdapter(configurationService, new ObjectMapper(), baseUrl, TEST_SECRET);
     }
 
     @AfterEach
@@ -61,15 +67,89 @@ class ElectroCoAdapterTest {
     }
 
     @Test
-    void inquire_ValidMeter_ReturnsExactScale2AmountAndReadsTimeoutFromConfig() {
-        server.createContext("/api/v1/bills/10000001", exchange -> {
+    void pay_ValidBill_SignsExactHmacAndConvertsNonRoundPiasters() {
+        server.createContext("/api/v2/payments", exchange -> {
+            String requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String timestamp = exchange.getRequestHeaders().getFirst("X-ElectroCo-Timestamp");
+            String actualSig = exchange.getRequestHeaders().getFirst("X-ElectroCo-Signature");
+            String canonical = timestamp + ".POST./api/v2/payments." + requestBody;
+            String expectedSig = computeExpectedHmac(canonical, TEST_SECRET);
+
+            assertThat(actualSig).isEqualTo(expectedSig);
+            assertThat(requestBody).contains("\"amount_piasters\":1235");
+
             String json = """
                     {
-                      "meterNumber": "10000001",
-                      "customerName": "Ahmed Hassan (Mock)",
-                      "amountDue": "350.00",
+                      "tx_ref": "PAY-ELC-1235",
+                      "biller_tx_ref": "ELC-V2-000002",
+                      "meter_ref": "10000001",
+                      "amount_piasters": 1235,
                       "currency": "EGP",
-                      "billingMonth": "2026-12",
+                      "status": "SUCCESS",
+                      "paid_at": "2026-12-16T18:05:00Z"
+                    }
+                    """;
+            sendJson(exchange, 200, json);
+        });
+
+        BillerPaymentResponse response = adapter.pay(new BillerPaymentRequest(
+                "ELECTROCO", "PAY-ELC-1235", new BigDecimal("12.35"), "EGP", Map.of("meterNumber", "10000001")
+        ));
+
+        assertThat(response.result()).isEqualTo(BillerResult.SUCCESS);
+        assertThat(response.billerReference()).isEqualTo("ELC-V2-000002");
+    }
+
+    @Test
+    void inquire_NonRoundPiasters_ReturnsExactScale2BigDecimal() {
+        server.createContext("/api/v2/bills/10000002", exchange -> {
+            String timestamp = exchange.getRequestHeaders().getFirst("X-ElectroCo-Timestamp");
+            String actualSig = exchange.getRequestHeaders().getFirst("X-ElectroCo-Signature");
+            String canonical = timestamp + ".GET./api/v2/bills/10000002.";
+            assertThat(actualSig).isEqualTo(computeExpectedHmac(canonical, TEST_SECRET));
+
+            String json = """
+                    {
+                      "meter_ref": "10000002",
+                      "customer_name": "Mona Ali (Mock)",
+                      "amount_piasters": 1235,
+                      "currency": "EGP",
+                      "billing_month": "2026-12",
+                      "status": "UNPAID"
+                    }
+                    """;
+            sendJson(exchange, 200, json);
+        });
+
+        BillerInquiryResponse response = adapter.inquire(
+                new BillerInquiryRequest("ELECTROCO", Map.of("meterNumber", "10000002"))
+        );
+
+        assertThat(response.amountDue()).isEqualTo(new BigDecimal("12.35"));
+        assertThat(response.amountDue().scale()).isEqualTo(2);
+    }
+
+    private String computeExpectedHmac(String canonical, String secret) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("Failed to compute test HMAC", ex);
+        }
+    }
+    @Test
+    void inquire_ValidMeter_ReturnsExactScale2AmountAndReadsTimeoutFromConfig() {
+        server.createContext("/api/v2/bills/10000001", exchange -> {
+            assertThat(exchange.getRequestHeaders().getFirst("X-ElectroCo-Signature")).isNotBlank();
+            assertThat(exchange.getRequestHeaders().getFirst("X-ElectroCo-Timestamp")).isNotBlank();
+            String json = """
+                    {
+                      "meter_ref": "10000001",
+                      "customer_name": "Ahmed Hassan (Mock)",
+                      "amount_piasters": 35000,
+                      "currency": "EGP",
+                      "billing_month": "2026-12",
                       "status": "UNPAID"
                     }
                     """;
@@ -93,7 +173,7 @@ class ElectroCoAdapterTest {
 
     @Test
     void inquire_UnknownMeter404_ThrowsResourceNotFoundException() {
-        server.createContext("/api/v1/bills/99999999", exchange ->
+        server.createContext("/api/v2/bills/99999999", exchange ->
                 sendJson(exchange, 404, "{\"error\":\"BILL_NOT_FOUND\",\"message\":\"No bill found\"}"));
 
         assertThatThrownBy(() -> adapter.inquire(
@@ -103,7 +183,7 @@ class ElectroCoAdapterTest {
 
     @Test
     void inquire_Server500_ThrowsCleanBillerIntegrationExceptionWithoutLeakingBody() {
-        server.createContext("/api/v1/bills/10000001", exchange -> sendJson(
+        server.createContext("/api/v2/bills/10000001", exchange -> sendJson(
                 exchange,
                 500,
                 "{\"error\":\"INTERNAL_ERROR\",\"stackTrace\":\"java.sql.SQLException: internal db host 10.0.0.5\"}"
@@ -119,21 +199,23 @@ class ElectroCoAdapterTest {
 
     @Test
     void pay_ValidBill_ReturnsSuccessWithBillerReference() {
-        server.createContext("/api/v1/payments", exchange -> {
+        server.createContext("/api/v2/payments", exchange -> {
+            assertThat(exchange.getRequestHeaders().getFirst("X-ElectroCo-Signature")).isNotBlank();
+            assertThat(exchange.getRequestHeaders().getFirst("X-ElectroCo-Timestamp")).isNotBlank();
             String requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            assertThat(requestBody).contains("\"reference\":\"PAY-ELC-001\"");
-            assertThat(requestBody).contains("\"meterNumber\":\"10000001\"");
-            assertThat(requestBody).contains("\"amount\":\"350.00\"");
+            assertThat(requestBody).contains("\"tx_ref\":\"PAY-ELC-001\"");
+            assertThat(requestBody).contains("\"meter_ref\":\"10000001\"");
+            assertThat(requestBody).contains("\"amount_piasters\":35000");
 
             String json = """
                     {
-                      "reference": "PAY-ELC-001",
-                      "billerReference": "ELC-000001",
-                      "meterNumber": "10000001",
-                      "amount": "350.00",
+                      "tx_ref": "PAY-ELC-001",
+                      "biller_tx_ref": "ELC-V2-000001",
+                      "meter_ref": "10000001",
+                      "amount_piasters": 35000,
                       "currency": "EGP",
                       "status": "SUCCESS",
-                      "paidAt": "2026-12-16T18:00:00Z"
+                      "paid_at": "2026-12-16T18:00:00Z"
                     }
                     """;
             sendJson(exchange, 200, json);
@@ -144,7 +226,7 @@ class ElectroCoAdapterTest {
         ));
 
         assertThat(response.result()).isEqualTo(BillerResult.SUCCESS);
-        assertThat(response.billerReference()).isEqualTo("ELC-000001");
+        assertThat(response.billerReference()).isEqualTo("ELC-V2-000001");
         assertThat(response.paymentReference()).isEqualTo("PAY-ELC-001");
         assertThat(response.failureReason()).isNull();
     }
@@ -152,7 +234,7 @@ class ElectroCoAdapterTest {
     @Test
     void pay_ResponseExceedsConfiguredTimeout_ReturnsBillerResultTimeoutCleanly() {
         when(configurationService.getInt(ConfigurationService.BILLER_TIMEOUT_SECONDS)).thenReturn(1);
-        server.createContext("/api/v1/payments", exchange -> {
+        server.createContext("/api/v2/payments", exchange -> {
             try {
                 Thread.sleep(2200L);
             } catch (InterruptedException ex) {
@@ -172,7 +254,7 @@ class ElectroCoAdapterTest {
 
     @Test
     void pay_Http503Outage_ReturnsFailedAndMasksSecretsWithoutLeakingInternals() {
-        server.createContext("/api/v1/payments", exchange -> sendJson(
+        server.createContext("/api/v2/payments", exchange -> sendJson(
                 exchange,
                 503,
                 "{\"error\":\"SERVICE_UNAVAILABLE\",\"message\":\"Internal node crash\",\"apiKey\":\"secret-123\"}"
@@ -190,7 +272,7 @@ class ElectroCoAdapterTest {
 
     @Test
     void pay_Http500And400Errors_MapCleanlyWithoutLeakingInternalDetails() {
-        server.createContext("/api/v1/payments", exchange -> {
+        server.createContext("/api/v2/payments", exchange -> {
             String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             if (reqBody.contains("PAY-500")) {
                 sendJson(exchange, 500, "{\"error\":\"INTERNAL_ERROR\",\"message\":\"NullPointerException at line 99\"}");
@@ -215,13 +297,13 @@ class ElectroCoAdapterTest {
 
     @Test
     void queryStatus_FoundAndNotFound_ReturnsNormalizedResult() {
-        server.createContext("/api/v1/payments/PAY-ELC-001", exchange -> sendJson(
+        server.createContext("/api/v2/payments/PAY-ELC-001", exchange -> sendJson(
                 exchange,
                 200,
-                "{\"reference\":\"PAY-ELC-001\",\"billerReference\":\"ELC-000001\","
-                        + "\"status\":\"SUCCESS\",\"paidAt\":\"2026-12-16T18:00:00Z\"}"
+                "{\"tx_ref\":\"PAY-ELC-001\",\"biller_tx_ref\":\"ELC-V2-000001\","
+                        + "\"status\":\"SUCCESS\",\"paid_at\":\"2026-12-16T18:00:00Z\"}"
         ));
-        server.createContext("/api/v1/payments/PAY-MISSING", exchange -> sendJson(
+        server.createContext("/api/v2/payments/PAY-MISSING", exchange -> sendJson(
                 exchange,
                 404,
                 "{\"error\":\"PAYMENT_NOT_FOUND\",\"message\":\"No payment found\"}"
@@ -231,7 +313,7 @@ class ElectroCoAdapterTest {
         BillerPaymentResponse missing = adapter.queryStatus("PAY-MISSING");
 
         assertThat(found.result()).isEqualTo(BillerResult.SUCCESS);
-        assertThat(found.billerReference()).isEqualTo("ELC-000001");
+        assertThat(found.billerReference()).isEqualTo("ELC-V2-000001");
         assertThat(missing.result()).isEqualTo(BillerResult.FAILED);
         assertThat(missing.errorCode()).isEqualTo("PAYMENT_NOT_FOUND");
     }
@@ -239,9 +321,9 @@ class ElectroCoAdapterTest {
     @Test
     void parseSettlementFile_ElectroCoCsv_ParsesExactBigDecimalRecords() {
         String csv = """
-                reference,biller_reference,meter_number,amount,currency,status,paid_at
-                PAY-ELC-001,ELC-000001,10000001,350.00,EGP,SUCCESS,2026-12-16T18:00:00Z
-                PAY-ELC-002,ELC-000002,10000002,125.50,EGP,SUCCESS,2026-12-16T18:05:00Z
+                tx_ref,biller_tx_ref,meter_ref,amount_piasters,currency,status,paid_at
+                PAY-ELC-001,ELC-V2-000001,10000001,35000,EGP,SUCCESS,2026-12-16T18:00:00Z
+                PAY-ELC-002,ELC-V2-000002,10000002,12550,EGP,SUCCESS,2026-12-16T18:05:00Z
                 """;
 
         List<SettlementRecord> records = adapter.parseSettlementFile(csv);
@@ -249,7 +331,7 @@ class ElectroCoAdapterTest {
         assertThat(records).hasSize(2);
         assertThat(records.get(0).billerCode()).isEqualTo("ELECTROCO");
         assertThat(records.get(0).paymentReference()).isEqualTo("PAY-ELC-001");
-        assertThat(records.get(0).billerReference()).isEqualTo("ELC-000001");
+        assertThat(records.get(0).billerReference()).isEqualTo("ELC-V2-000001");
         assertThat(records.get(0).amount()).isEqualTo(new BigDecimal("350.00"));
         assertThat(records.get(0).amount().scale()).isEqualTo(2);
         assertThat(records.get(0).status()).isEqualTo(BillerResult.SUCCESS);
@@ -258,7 +340,7 @@ class ElectroCoAdapterTest {
 
     @Test
     void parseSettlementFile_HeaderOnlyCsv_ReturnsEmptyList() {
-        String headerOnly = "reference,biller_reference,meter_number,amount,currency,status,paid_at\n";
+        String headerOnly = "tx_ref,biller_tx_ref,meter_ref,amount_piasters,currency,status,paid_at\n";
 
         assertThat(adapter.parseSettlementFile(headerOnly)).isEmpty();
     }
