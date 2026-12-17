@@ -42,8 +42,8 @@ public final class EmbeddedBillerMocks {
             this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             this.executor = Executors.newCachedThreadPool();
             this.server.setExecutor(executor);
-            this.server.createContext("/api/v1/bills/", this::handleInquiry);
-            this.server.createContext("/api/v1/payments", this::handlePayment);
+            this.server.createContext("/api/v2/bills/", this::handleInquiry);
+            this.server.createContext("/api/v2/payments", this::handlePayment);
             this.server.start();
         }
 
@@ -74,13 +74,20 @@ public final class EmbeddedBillerMocks {
         private void handleInquiry(HttpExchange exchange) throws IOException {
             String path = exchange.getRequestURI().getPath();
             String meter = path.substring(path.lastIndexOf('/') + 1);
+            String sig = exchange.getRequestHeaders().getFirst("X-ElectroCo-Signature");
+            String ts = exchange.getRequestHeaders().getFirst("X-ElectroCo-Timestamp");
+            if (sig == null || sig.isBlank() || ts == null || ts.isBlank()) {
+                writeResponse(exchange, 401, "application/json",
+                        "{\"error\":\"UNAUTHORIZED\",\"message\":\"Missing signature headers\"}");
+                return;
+            }
             String body = """
                     {
-                      "meterNumber": "%s",
-                      "customerName": "Ahmed Hassan (Mock)",
-                      "amountDue": "350.00",
+                      "meter_ref": "%s",
+                      "customer_name": "Ahmed Hassan (Mock)",
+                      "amount_piasters": 35000,
                       "currency": "EGP",
-                      "billingMonth": "2026-12",
+                      "billing_month": "2026-12",
                       "status": "UNPAID"
                     }
                     """.formatted(meter);
@@ -90,6 +97,13 @@ public final class EmbeddedBillerMocks {
         private void handlePayment(HttpExchange exchange) throws IOException {
             int seq = payRequestCount.incrementAndGet();
             String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String sig = exchange.getRequestHeaders().getFirst("X-ElectroCo-Signature");
+            String ts = exchange.getRequestHeaders().getFirst("X-ElectroCo-Timestamp");
+            if (sig == null || sig.isBlank() || ts == null || ts.isBlank()) {
+                writeResponse(exchange, 401, "application/json",
+                        "{\"error\":\"UNAUTHORIZED\",\"message\":\"Missing signature headers\"}");
+                return;
+            }
 
             long delay = payDelayMillis.get();
             if (delay > 0L) {
@@ -113,13 +127,13 @@ public final class EmbeddedBillerMocks {
                 return;
             }
 
-            String ref = extractJsonString(reqBody, "reference", "REF-" + seq);
+            String ref = extractJsonString(reqBody, "tx_ref", "REF-" + seq);
             String body = """
                     {
-                      "reference": "%s",
-                      "billerReference": "ELC-%06d",
+                      "tx_ref": "%s",
+                      "biller_tx_ref": "ELC-V2-%06d",
                       "status": "SUCCESS",
-                      "confirmedAt": "%s"
+                      "paid_at": "%s"
                     }
                     """.formatted(ref, seq, Instant.now());
             writeResponse(exchange, 200, "application/json", body);

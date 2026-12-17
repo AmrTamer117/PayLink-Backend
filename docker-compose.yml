@@ -22,11 +22,11 @@ services:
     volumes:
       - kafka_data:/var/lib/kafka/data
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
-      interval: 10s
-      timeout: 10s
+      test: [ "CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1" ]
+      interval: 15s
+      timeout: 30s
       retries: 10
-      start_period: 15s
+      start_period: 30s
 
   db:
     image: postgres:16-alpine
@@ -50,6 +50,7 @@ services:
     container_name: paylink-mock-electroco
     environment:
       PORT: "8081"
+      ELECTROCO_SHARED_SECRET: ${ELECTROCO_SHARED_SECRET:-dev-only-electroco-local-secret}
     ports:
       - "8081:8081"
     healthcheck:
@@ -100,6 +101,7 @@ services:
       SPRING_DATASOURCE_USERNAME: paylink
       SPRING_DATASOURCE_PASSWORD: paylink
       ELECTROCO_BASE_URL: http://mock-electroco:8081
+      ELECTROCO_SHARED_SECRET: ${ELECTROCO_SHARED_SECRET:-dev-only-electroco-local-secret}
       AQUACO_BASE_URL: http://mock-aquaco:8082
       TOPUPNET_BASE_URL: http://mock-topupnet:8083
       TOPUPNET_SHARED_SECRET: ${TOPUPNET_SHARED_SECRET:-dev-only-topupnet-local-secret}
