@@ -1,9 +1,5 @@
 package com.paylink.integration.adapter;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
-import java.security.GeneralSecurityException;
-import java.util.HexFormat;
 import com.paylink.common.exception.BillerIntegrationException;
 import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
@@ -24,11 +20,15 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import tools.jackson.databind.ObjectMapper;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -130,15 +130,6 @@ class ElectroCoAdapterTest {
         assertThat(response.amountDue().scale()).isEqualTo(2);
     }
 
-    private String computeExpectedHmac(String canonical, String secret) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            return HexFormat.of().formatHex(mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8)));
-        } catch (GeneralSecurityException ex) {
-            throw new IllegalStateException("Failed to compute test HMAC", ex);
-        }
-    }
     @Test
     void inquire_ValidMeter_ReturnsExactScale2AmountAndReadsTimeoutFromConfig() {
         server.createContext("/api/v2/bills/10000001", exchange -> {
@@ -349,9 +340,9 @@ class ElectroCoAdapterTest {
 
     @Test
     void parseSettlementFile_QuotedFieldsFailedStatusAndMalformedRows_ValidatedCorrectly() {
-        String csv = "reference,biller_reference,meter_number,amount,currency,status,paid_at\n"
+        String csv = "tx_ref,biller_tx_ref,meter_ref,amount_piasters,currency,status,paid_at\n"
                 + "\n"
-                + "\"PAY-ELC-Q1\",\"ELC-\"\"01\"\"\",10000001,250.00,EGP,FAILED,2026-12-16T18:00:00Z\n";
+                + "\"PAY-ELC-Q1\",\"ELC-\"\"01\"\"\",10000001,25000,EGP,FAILED,2026-12-16T18:00:00Z\n";
         List<SettlementRecord> parsed = adapter.parseSettlementFile(csv);
         assertThat(parsed).hasSize(1);
         assertThat(parsed.get(0).billerReference()).isEqualTo("ELC-\"01\"");
@@ -360,10 +351,10 @@ class ElectroCoAdapterTest {
         assertThatThrownBy(() -> adapter.parseSettlementFile("ONLY,THREE,COLS"))
                 .isInstanceOf(InvalidRequestException.class);
         assertThatThrownBy(() -> adapter.parseSettlementFile(
-                ",ELC-1,10000001,100.00,EGP,SUCCESS,2026-12-16T18:00:00Z"))
+                ",ELC-1,10000001,10000,EGP,SUCCESS,2026-12-16T18:00:00Z"))
                 .isInstanceOf(InvalidRequestException.class);
         assertThatThrownBy(() -> adapter.parseSettlementFile(
-                "PAY-1,ELC-1,10000001,-10.00,EGP,SUCCESS,2026-12-16T18:00:00Z"))
+                "PAY-1,ELC-1,10000001,-1000,EGP,SUCCESS,2026-12-16T18:00:00Z"))
                 .isInstanceOf(InvalidRequestException.class);
         assertThatThrownBy(() -> adapter.parseSettlementFile(
                 "PAY-1,ELC-1,10000001,abc,EGP,SUCCESS,2026-12-16T18:00:00Z"))
@@ -373,7 +364,10 @@ class ElectroCoAdapterTest {
     @Test
     void payAndInquire_MeterNotFoundNonSuccess2xxTimeoutIoAndValidationGuards_WorkCleanly() {
         ElectroCoAdapter trailingSlashAdapter = new ElectroCoAdapter(
-                configurationService, new ObjectMapper(), "http://127.0.0.1:" + server.getAddress().getPort() + "/"
+                configurationService,
+                new ObjectMapper(),
+                "http://127.0.0.1:" + server.getAddress().getPort() + "/",
+                TEST_SECRET
         );
 
         // AbstractHttpBillerAdapter & ElectroCo validation guards
@@ -392,17 +386,17 @@ class ElectroCoAdapterTest {
         ))).isInstanceOf(InvalidRequestException.class);
         assertThatThrownBy(() -> trailingSlashAdapter.queryStatus("   ")).isInstanceOf(InvalidRequestException.class);
 
-        server.createContext("/api/v1/payments", exchange -> {
+        server.createContext("/api/v2/payments", exchange -> {
             String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             if (body.contains("PAY-NOTFOUND")) {
                 sendJson(exchange, 404, "{\"error\":\"METER_NOT_FOUND\"}");
             } else if (body.contains("PAY-NONJSON")) {
                 sendJson(exchange, 502, "<html>bad gateway</html>");
             } else {
-                sendJson(exchange, 200, "{\"status\":\"DECLINED\",\"billerReference\":\"\",\"paidAt\":\"bad-ts\"}");
+                sendJson(exchange, 200, "{\"status\":\"DECLINED\",\"biller_tx_ref\":\"\",\"paid_at\":\"bad-ts\"}");
             }
         });
-        server.createContext("/api/v1/bills/SLOW_METER", exchange -> {
+        server.createContext("/api/v2/bills/SLOW_METER", exchange -> {
             try {
                 Thread.sleep(2200L);
             } catch (InterruptedException ex) {
@@ -444,6 +438,16 @@ class ElectroCoAdapterTest {
                 "ELECTROCO", "PAY-IO", new BigDecimal("50.00"), "EGP", Map.of("meterNumber", "10000001")
         ));
         assertThat(ioPay.result()).isEqualTo(BillerResult.TIMEOUT);
+    }
+
+    private String computeExpectedHmac(String canonical, String secret) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("Failed to compute test HMAC", ex);
+        }
     }
 
     private void sendJson(HttpExchange exchange, int status, String body) throws IOException {
