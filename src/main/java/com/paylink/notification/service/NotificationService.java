@@ -2,6 +2,7 @@ package com.paylink.notification.service;
 
 import com.paylink.common.event.PaymentCompletedEvent;
 import com.paylink.common.event.PaymentFailedEvent;
+import com.paylink.common.event.PaymentNotificationEvent;
 import com.paylink.common.event.PaymentUnknownEvent;
 import com.paylink.common.model.PreferredLanguage;
 import com.paylink.common.service.ConfigurationService;
@@ -118,6 +119,42 @@ public class NotificationService {
                 event.failureReason(),
                 language
         );
+        dispatchPaymentChannels(event.customerId(), TYPE_PAYMENT_UNKNOWN, message, language);
+    }
+
+    /** Kafka entry point for completed payments. Each event is handled in its own transaction. */
+    @Transactional
+    public void onPaymentCompleted(PaymentNotificationEvent event) {
+        if (event == null) {
+            return;
+        }
+        PreferredLanguage language = resolveLanguage(event.preferredLanguage());
+        String message = renderPaymentMessage(TYPE_PAYMENT_COMPLETED, event.billerName(), event.paymentRef(),
+                event.billAmount(), event.serviceFee(), event.totalAmount(), event.failureReason(), language);
+        dispatchPaymentChannels(event.customerId(), TYPE_PAYMENT_COMPLETED, message, language);
+    }
+
+    /** Kafka entry point for failed payments. */
+    @Transactional
+    public void onPaymentFailed(PaymentNotificationEvent event) {
+        if (event == null) {
+            return;
+        }
+        PreferredLanguage language = resolveLanguage(event.preferredLanguage());
+        String message = renderPaymentMessage(TYPE_PAYMENT_FAILED, event.billerName(), event.paymentRef(),
+                event.billAmount(), event.serviceFee(), event.totalAmount(), event.failureReason(), language);
+        dispatchPaymentChannels(event.customerId(), TYPE_PAYMENT_FAILED, message, language);
+    }
+
+    /** Kafka entry point for payments whose biller outcome is still unknown. */
+    @Transactional
+    public void onPaymentUnknown(PaymentNotificationEvent event) {
+        if (event == null) {
+            return;
+        }
+        PreferredLanguage language = resolveLanguage(event.preferredLanguage());
+        String message = renderPaymentMessage(TYPE_PAYMENT_UNKNOWN, event.billerName(), event.paymentRef(),
+                event.billAmount(), event.serviceFee(), event.totalAmount(), event.failureReason(), language);
         dispatchPaymentChannels(event.customerId(), TYPE_PAYMENT_UNKNOWN, message, language);
     }
 
