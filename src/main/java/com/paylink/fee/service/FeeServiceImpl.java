@@ -1,6 +1,7 @@
 package com.paylink.fee.service;
 
 import com.paylink.biller.model.BillerStatus;
+import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.service.AuditService;
 import com.paylink.fee.dto.CreatePromotionRequest;
 import com.paylink.fee.dto.PromotionResponse;
@@ -100,7 +101,7 @@ public class FeeServiceImpl implements FeeService {
     @Transactional
     public PromotionResponse createPromotion(CreatePromotionRequest request, Long adminUserId) {
         if (request.endDate().isBefore(request.startDate())) {
-            throw new IllegalArgumentException("endDate must not be before startDate");
+            throw new InvalidRequestException("endDate must not be before startDate");
         }
 
         Promotion promotion = Promotion.builder()
