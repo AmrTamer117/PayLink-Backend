@@ -73,6 +73,9 @@ jobs:
     needs: build-lint-test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted]
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout repository
