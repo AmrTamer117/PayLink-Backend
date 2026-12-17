@@ -225,6 +225,26 @@ public class BillerGatewayService {
                     );
                 }
 
+                if (callbackRepository.existsByBillerIdAndCallbackReferenceAndProcessingStatus(
+                        topUpNet.getId(), reference, CallbackProcessingStatus.PROCESSED)) {
+                    log.warn("Conflicting late TopUpNet callback ignored (ref={}, eventId={}, result={})",
+                            reference, eventId, billerResult);
+                    persistCallback(
+                            topUpNet.getId(),
+                            eventId,
+                            reference,
+                            payloadHash,
+                            sanitizedMap,
+                            CallbackProcessingStatus.STATE_MISMATCH
+                    );
+                    return new CallbackAckResponse(
+                            CallbackProcessingStatus.STATE_MISMATCH.name(),
+                            eventId,
+                            reference,
+                            "Callback ignored because a final callback for this payment was already processed"
+                    );
+                }
+
                 persistCallback(
                         topUpNet.getId(),
                         eventId,
@@ -380,9 +400,9 @@ public class BillerGatewayService {
     }
 
     private Object resolveCallbackLock(Long billerId, String eventId, String reference, String payloadHash) {
-        String key = (eventId != null)
-                ? billerId + ":EVT:" + eventId
-                : billerId + ":REF:" + reference + ":" + payloadHash;
+        String key = (reference != null && !reference.isBlank())
+                ? billerId + ":REF:" + reference
+                : (eventId != null ? billerId + ":EVT:" + eventId : billerId + ":HASH:" + payloadHash);
         int stripe = Math.floorMod(key.hashCode(), CALLBACK_LOCK_STRIPES);
         return callbackLockStripes[stripe];
     }

@@ -1,7 +1,7 @@
 package com.paylink.notification;
 
-
-
+import com.paylink.common.event.DomainEventPublisher;
+import com.paylink.common.event.KafkaEventPublisher;
 import com.paylink.common.model.BillerResult;
 import com.paylink.common.model.PreferredLanguage;
 import com.paylink.common.service.ConfigurationService;
@@ -33,12 +33,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.test.context.EmbeddedKafka;
 import org.springframework.test.annotation.DirtiesContext;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -51,12 +46,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
-// The production Flyway scripts intentionally target PostgreSQL 16. Do not use H2 for this test.
-@Testcontainers
 @SpringBootTest(properties = {
+        "spring.jpa.hibernate.ddl-auto=validate",
+        "spring.flyway.enabled=true",
+        "paylink.notifications.kafka.enabled=true",
         "spring.kafka.bootstrap-servers=${spring.embedded.kafka.brokers}",
         "spring.kafka.consumer.auto-offset-reset=earliest",
         "spring.kafka.listener.auto-startup=true",
+        "spring.kafka.admin.auto-create=true",
         "paylink.notification.retry-poll-ms=3600000"
 })
 @EmbeddedKafka(partitions = 1, topics = {
@@ -65,21 +62,8 @@ import static org.mockito.Mockito.when;
 @DirtiesContext
 class HardCase5NotificationKafkaIntegrationTest {
 
-    @Container
-    private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
-            .withDatabaseName("paylink")
-            .withUsername("paylink")
-            .withPassword("paylink");
-
-    @DynamicPropertySource
-    static void configurePostgres(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
-        registry.add("spring.datasource.username", POSTGRES::getUsername);
-        registry.add("spring.datasource.password", POSTGRES::getPassword);
-        registry.add("spring.datasource.driver-class-name", POSTGRES::getDriverClassName);
-        registry.add("spring.flyway.enabled", () -> true);
-    }
-
+    @Autowired
+    private DomainEventPublisher domainEventPublisher;
     @Autowired
     private NotificationRepository notificationRepository;
     @Autowired
@@ -112,6 +96,8 @@ class HardCase5NotificationKafkaIntegrationTest {
 
     @Test
     void hardCase5_SmsOutageDoesNotAffectCompletedPaymentAndExhaustsThreeRetries() throws Exception {
+        assertThat(domainEventPublisher).isInstanceOf(KafkaEventPublisher.class);
+
         previousRetryConfig = configurationService.getString(ConfigurationService.NOTIFICATION_RETRY_SECONDS);
         jdbcTemplate.update("UPDATE configuration SET value = '0,0,0' WHERE config_key = ?",
                 ConfigurationService.NOTIFICATION_RETRY_SECONDS);

@@ -1,10 +1,14 @@
 package com.paylink.common.event;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.stereotype.Component;
 
 import java.util.Objects;
 
+@Component
+@ConditionalOnProperty(name = "paylink.notifications.kafka.enabled", havingValue = "false")
 @RequiredArgsConstructor
 public class SpringEventPublisher implements DomainEventPublisher {
 

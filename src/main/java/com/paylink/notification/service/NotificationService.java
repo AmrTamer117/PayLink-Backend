@@ -2,8 +2,8 @@ package com.paylink.notification.service;
 
 import com.paylink.common.event.PaymentCompletedEvent;
 import com.paylink.common.event.PaymentFailedEvent;
-import com.paylink.common.event.PaymentUnknownEvent;
 import com.paylink.common.event.PaymentNotificationEvent;
+import com.paylink.common.event.PaymentUnknownEvent;
 import com.paylink.common.model.PreferredLanguage;
 import com.paylink.common.service.ConfigurationService;
 import com.paylink.notification.model.Channel;
@@ -16,7 +16,10 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -59,7 +62,8 @@ public class NotificationService {
         this.clock = clock;
     }
 
-    @Transactional
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void onPaymentCompleted(PaymentCompletedEvent event) {
         if (event == null) {
             return;
@@ -78,7 +82,8 @@ public class NotificationService {
         dispatchPaymentChannels(event.customerId(), TYPE_PAYMENT_COMPLETED, message, language);
     }
 
-    @Transactional
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void onPaymentFailed(PaymentFailedEvent event) {
         if (event == null) {
             return;
@@ -97,7 +102,8 @@ public class NotificationService {
         dispatchPaymentChannels(event.customerId(), TYPE_PAYMENT_FAILED, message, language);
     }
 
-    @Transactional
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void onPaymentUnknown(PaymentUnknownEvent event) {
         if (event == null) {
             return;

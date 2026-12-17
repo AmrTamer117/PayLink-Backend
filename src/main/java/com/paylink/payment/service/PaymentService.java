@@ -72,6 +72,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 @Slf4j
@@ -115,7 +117,7 @@ public class PaymentService {
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final PlatformTransactionManager transactionManager;
-    private final Object[] idempotencyLockStripes = initLockStripes();
+    private final ConcurrentHashMap<String, KeyLock> idempotencyLocks = new ConcurrentHashMap<>();
     private final Object[] inquiryLockStripes = initLockStripes();
     private final Object[] resolutionLockStripes = initLockStripes();
 
@@ -268,37 +270,42 @@ public class PaymentService {
         }
         String payloadHash = computePaymentPayloadHash(request);
 
-        Object stripeLock = resolveLock(idempotencyLockStripes, customerId + ":" + trimmedKey);
-        synchronized (stripeLock) {
-            Optional<IdempotencyRecord> existingRecord = executeInTransaction(() ->
-                    idempotencyRecordRepository.findByCustomerIdAndIdempotencyKey(customerId, trimmedKey));
-            if (existingRecord.isPresent()) {
-                return handleExistingIdempotencyRecord(existingRecord.get(), payloadHash);
-            }
+        String lockKey = customerId + ":" + trimmedKey;
+        KeyLock keyLock = acquireIdempotencyLock(lockKey);
+        try {
+            synchronized (keyLock) {
+                Optional<IdempotencyRecord> existingRecord = executeInTransaction(() ->
+                        idempotencyRecordRepository.findByCustomerIdAndIdempotencyKey(customerId, trimmedKey));
+                if (existingRecord.isPresent()) {
+                    return handleExistingIdempotencyRecord(existingRecord.get(), payloadHash);
+                }
 
-            PreparedPaymentContext prepared;
-            Object inquiryLock = resolveLock(inquiryLockStripes, String.valueOf(request.inquiryId()));
-            synchronized (inquiryLock) {
-                prepared = executeInTransaction(() ->
-                        prepareAndReservePayment(customerId, trimmedKey, payloadHash, request));
-            }
+                PreparedPaymentContext prepared;
+                Object inquiryLock = resolveLock(inquiryLockStripes, String.valueOf(request.inquiryId()));
+                synchronized (inquiryLock) {
+                    prepared = executeInTransaction(() ->
+                            prepareAndReservePayment(customerId, trimmedKey, payloadHash, request));
+                }
 
-            if (prepared.limitBreachReason() != null) {
-                throw new PaymentLimitExceededException(prepared.limitBreachReason());
-            }
-            if (prepared.insufficientFundsReason() != null) {
-                throw new InsufficientFundsException(prepared.insufficientFundsReason());
-            }
+                if (prepared.limitBreachReason() != null) {
+                    throw new PaymentLimitExceededException(prepared.limitBreachReason());
+                }
+                if (prepared.insufficientFundsReason() != null) {
+                    throw new InsufficientFundsException(prepared.insufficientFundsReason());
+                }
 
-            // Phase 2: External biller dispatch outside DB transaction so no DB connection is held open
-            BillerPaymentResponse billerResponse = dispatchToBillerSafely(prepared);
+                // Phase 2: External biller dispatch outside DB transaction so no DB connection is held open
+                BillerPaymentResponse billerResponse = dispatchToBillerSafely(prepared);
 
-            // Phase 3: Synchronize on payment reference so an ultra-fast async callback cannot race dispatch
-            Object refLock = resolveLock(resolutionLockStripes, prepared.payment().getReference());
-            synchronized (refLock) {
-                return executeInTransaction(() ->
-                        finalizeBillerDispatch(prepared, billerResponse));
+                // Phase 3: Synchronize on payment reference so an ultra-fast async callback cannot race dispatch
+                Object refLock = resolveLock(resolutionLockStripes, prepared.payment().getReference());
+                synchronized (refLock) {
+                    return executeInTransaction(() ->
+                            finalizeBillerDispatch(prepared, billerResponse));
+                }
             }
+        } finally {
+            releaseIdempotencyLock(lockKey, keyLock);
         }
     }
 
@@ -1057,6 +1064,23 @@ public class PaymentService {
         return template.execute(status -> action.get());
     }
 
+    private KeyLock acquireIdempotencyLock(String key) {
+        return idempotencyLocks.compute(key, (k, existing) -> {
+            KeyLock lock = (existing != null) ? existing : new KeyLock();
+            lock.waiters.incrementAndGet();
+            return lock;
+        });
+    }
+
+    private void releaseIdempotencyLock(String key, KeyLock lock) {
+        idempotencyLocks.computeIfPresent(key, (k, existing) -> {
+            if (existing == lock && existing.waiters.decrementAndGet() == 0) {
+                return null;
+            }
+            return existing;
+        });
+    }
+
     private Object resolveLock(Object[] stripes, String key) {
         return stripes[Math.floorMod(key.hashCode(), stripes.length)];
     }
@@ -1067,6 +1091,10 @@ public class PaymentService {
             stripes[i] = new Object();
         }
         return stripes;
+    }
+
+    private static final class KeyLock {
+        private final AtomicInteger waiters = new AtomicInteger(0);
     }
 
     private record ValidatedInquiryContext(

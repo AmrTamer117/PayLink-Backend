@@ -3,10 +3,11 @@ package com.paylink.common.event;
 import com.paylink.common.kafka.KafkaTopics;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Primary;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
-import org.springframework.context.annotation.Primary;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -17,6 +18,7 @@ import java.util.concurrent.CompletableFuture;
 @Slf4j
 @Component
 @Primary
+@ConditionalOnProperty(name = "paylink.notifications.kafka.enabled", havingValue = "true", matchIfMissing = true)
 @RequiredArgsConstructor
 public class KafkaEventPublisher implements DomainEventPublisher {
 

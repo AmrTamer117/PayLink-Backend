@@ -299,6 +299,35 @@ class CallbackControllerTest {
     }
 
     @Test
+    void lateConflictingCallbackAfterProcessed_Returns200StateMismatchAndDoesNotEmitEvent() throws Exception {
+        String body = samplePayload("TUN-EVT-CONFLICT-2", "PAY-2026-0099", "failed");
+        String sig = sign(body);
+
+        when(callbackRepository.existsByBillerIdAndExternalEventIdAndProcessingStatus(
+                TOPUPNET_BILLER_ID, "TUN-EVT-CONFLICT-2", CallbackProcessingStatus.PROCESSED
+        )).thenReturn(false);
+        when(callbackRepository.existsByBillerIdAndCallbackReferenceAndPayloadHashAndProcessingStatus(
+                eq(TOPUPNET_BILLER_ID), eq("PAY-2026-0099"), any(), eq(CallbackProcessingStatus.PROCESSED)
+        )).thenReturn(false);
+        when(callbackRepository.existsByBillerIdAndCallbackReferenceAndProcessingStatus(
+                TOPUPNET_BILLER_ID, "PAY-2026-0099", CallbackProcessingStatus.PROCESSED
+        )).thenReturn(true);
+
+        mockMvc.perform(post("/api/v1/callbacks/topupnet")
+                        .header("X-TopUpNet-Signature", sig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("STATE_MISMATCH"))
+                .andExpect(jsonPath("$.reference").value("PAY-2026-0099"));
+
+        verify(domainEventPublisher, never()).publish(any(BillerResultReceived.class));
+        ArgumentCaptor<BillerCallback> savedCaptor = ArgumentCaptor.forClass(BillerCallback.class);
+        verify(callbackRepository).save(savedCaptor.capture());
+        assertThat(savedCaptor.getValue().getProcessingStatus()).isEqualTo(CallbackProcessingStatus.STATE_MISMATCH);
+    }
+
+    @Test
     void callbackEndpoint_IsDocumentedWithOpenApiOperation() throws NoSuchMethodException {
         Method method = CallbackController.class.getMethod("handleTopUpNetCallback", byte[].class, String.class);
         Operation op = method.getAnnotation(Operation.class);
