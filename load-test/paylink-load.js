@@ -6,11 +6,13 @@ import exec from 'k6/execution';
 /*
  * Full run: 50 workflows/s x 60s, with one inquiry and one payment per workflow
  * (100 HTTP requests/s, 6,000 requests total).
- * PAYLINK_WALLET_POOL is JSON keyed by biller code. Each wallet contains:
+ * PAYLINK_WALLET_POOL (inline JSON) or PAYLINK_WALLET_POOL_FILE (path to JSON file)
+ * provides fixtures keyed by biller code. Each wallet contains:
  * { "token": "<customer JWT>", "billerId": 1, "serviceId": 1,
- *   "inputValues": { "meterNumber": "10000001" } }
+ *   "inputValues": { "meterNumber": "10000004" } }
  * TOPUPNET entries also require "amount": "10.00".
- * Provide enough funded customer fixtures to stay within wallet and daily limits.
+ * Provide enough funded customer fixtures to stay within wallet and daily limits
+ * (generate them with: node load-test/prepare-wallet-pool.mjs --out /tmp/wallet-pool.json).
  *
  * API smoke: PAYLINK_SMOKE=1 runs one workflow/s for 5s against the loopback API.
  * Offline smoke: PAYLINK_SMOKE=1 PAYLINK_DRY_RUN=1 runs the k6 scenario without HTTP.
@@ -18,6 +20,8 @@ import exec from 'k6/execution';
 const BILLER_CODES = ['ELECTROCO', 'AQUACO', 'TOPUPNET'];
 const SMOKE = __ENV.PAYLINK_SMOKE === '1';
 const DRY_RUN = __ENV.PAYLINK_DRY_RUN === '1';
+const RAW_WALLET_POOL = __ENV.PAYLINK_WALLET_POOL
+  || (__ENV.PAYLINK_WALLET_POOL_FILE ? open(__ENV.PAYLINK_WALLET_POOL_FILE) : '');
 const ITERATIONS_PER_SECOND = SMOKE ? 1 : 50;
 const DURATION_SECONDS = SMOKE ? 5 : 60;
 const REQUESTS_PER_WORKFLOW = 2;
@@ -77,13 +81,16 @@ function validateTarget(baseUrl) {
 }
 
 function parseWalletPool() {
-  if (!__ENV.PAYLINK_WALLET_POOL) {
-    throw new Error('PAYLINK_WALLET_POOL is required; provide pre-funded customer fixtures as JSON');
+  if (!RAW_WALLET_POOL) {
+    throw new Error(
+      'PAYLINK_WALLET_POOL or PAYLINK_WALLET_POOL_FILE is required; '
+        + 'generate fixtures with: node load-test/prepare-wallet-pool.mjs',
+    );
   }
 
   let pool;
   try {
-    pool = JSON.parse(__ENV.PAYLINK_WALLET_POOL);
+    pool = JSON.parse(RAW_WALLET_POOL);
   } catch {
     throw new Error('PAYLINK_WALLET_POOL must contain valid JSON');
   }
