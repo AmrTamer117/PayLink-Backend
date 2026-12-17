@@ -101,6 +101,9 @@ public class Payment {
     @Builder.Default
     private int unknownRetryCount = 0;
 
+    @Column(name = "unknown_since")
+    private Instant unknownSince;
+
     @Column(name = "next_retry_at")
     private Instant nextRetryAt;
 

@@ -1,0 +1,18 @@
+Pattern #5: State — code before
+
+The initial transition validator uses a switch on the current payment state:
+
+private boolean isAllowedTransition(PaymentStatus currentState, PaymentStatus targetState) {
+    return switch (currentState) {
+        case INITIATED -> targetState == PaymentStatus.FUNDS_HELD
+                || targetState == PaymentStatus.REJECTED;
+        case FUNDS_HELD -> targetState == PaymentStatus.SENT_TO_BILLER;
+        case SENT_TO_BILLER -> targetState == PaymentStatus.COMPLETED
+                || targetState == PaymentStatus.FAILED
+                || targetState == PaymentStatus.UNKNOWN;
+        case UNKNOWN -> targetState == PaymentStatus.COMPLETED
+                || targetState == PaymentStatus.FAILED;
+        case FAILED -> targetState == PaymentStatus.REFUNDED;
+        case COMPLETED, REFUNDED, REJECTED -> false;
+    };
+}

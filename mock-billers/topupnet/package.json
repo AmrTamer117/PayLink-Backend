@@ -1,0 +1,14 @@
+{
+  "name": "mock-topupnet",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone TopUpNet async callback mock biller server with HMAC-SHA256 signing for PayLink integration testing",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {}
+}

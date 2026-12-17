@@ -1,0 +1,14 @@
+{
+  "name": "mock-electroco",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone ElectroCo API v1 mock biller server for PayLink integration testing",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {}
+}
