@@ -202,6 +202,79 @@ class TopUpNetAdapterTest {
     void parseSettlementFile_MalformedJson_ThrowsInvalidRequestException() {
         assertThatThrownBy(() -> adapter.parseSettlementFile("{not-valid-json"))
                 .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile("{\"billerCode\":\"TOPUPNET\"}"))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("transactions");
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                "{\"transactions\":[{\"reference\":\"\",\"amount\":\"50.00\"}]}"
+        )).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                "{\"transactions\":[{\"reference\":\"PAY-1\",\"amount\":\"-10.00\"}]}"
+        )).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.parseSettlementFile(
+                "{\"transactions\":[{\"reference\":\"PAY-1\",\"amount\":\"not-a-number\"}]}"
+        )).isInstanceOf(InvalidRequestException.class);
+        assertThat(adapter.parseSettlementFile("   ")).isEmpty();
+    }
+
+    @Test
+    void pay_Http200AcceptedUnknownErrorCodeAndNetworkIoError_HandleAllBranchesCleanly() {
+        server.createContext("/api/v1/topups", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (body.contains("PAY-200-ACC")) {
+                sendJson(exchange, 200, "{\"status\":\"accepted\",\"reference\":\"PAY-200-ACC\"}");
+            } else {
+                sendJson(exchange, 422, "{\"error\":\"LIMIT_EXCEEDED\"}");
+            }
+        });
+
+        BillerPaymentResponse accepted200 = adapter.pay(new BillerPaymentRequest(
+                "TOPUPNET", "PAY-200-ACC", new BigDecimal("25.00"), "EGP", Map.of("mobileNumber", "01012345678")
+        ));
+        assertThat(accepted200.result()).isEqualTo(BillerResult.ACCEPTED);
+        assertThat(accepted200.result()).isNotEqualTo(BillerResult.SUCCESS);
+
+        BillerPaymentResponse defaultErr = adapter.pay(new BillerPaymentRequest(
+                "TOPUPNET", "PAY-422-UNK", new BigDecimal("25.00"), "EGP", Map.of("mobileNumber", "01012345678")
+        ));
+        assertThat(defaultErr.result()).isEqualTo(BillerResult.FAILED);
+        assertThat(defaultErr.errorCode()).isEqualTo("LIMIT_EXCEEDED");
+        assertThat(defaultErr.failureReason()).contains("TopUpNet rejected");
+
+        // Network IO error against stopped server -> normalized TIMEOUT
+        server.stop(0);
+        server = null;
+        BillerPaymentResponse ioErr = adapter.pay(new BillerPaymentRequest(
+                "TOPUPNET", "PAY-IO-ERR", new BigDecimal("25.00"), "EGP", Map.of("mobileNumber", "01012345678")
+        ));
+        assertThat(ioErr.result()).isEqualTo(BillerResult.TIMEOUT);
+    }
+
+    @Test
+    void validationGuardsAndAcceptedAtTimestampFallback_WorkCleanly() {
+        assertThatThrownBy(() -> adapter.inquire(null)).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.pay(new BillerPaymentRequest(
+                "TOPUPNET", "PAY-NO-MOB", new BigDecimal("10.00"), "EGP", Map.of()
+        ))).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> adapter.queryStatus("  ")).isInstanceOf(InvalidRequestException.class);
+
+        String jsonWithAcceptedAt = """
+                {
+                  "transactions": [
+                    {
+                      "reference": "PAY-TUN-ACC",
+                      "billerReference": "TUN-77",
+                      "amount": "30.00",
+                      "currency": "EGP",
+                      "status": "success",
+                      "acceptedAt": "2026-12-16T19:00:00Z"
+                    }
+                  ]
+                }
+                """;
+        List<SettlementRecord> parsed = adapter.parseSettlementFile(jsonWithAcceptedAt);
+        assertThat(parsed).hasSize(1);
+        assertThat(parsed.get(0).settledAt().toString()).isEqualTo("2026-12-16T19:00:00Z");
     }
 
     private void sendJson(HttpExchange exchange, int status, String body) throws IOException {

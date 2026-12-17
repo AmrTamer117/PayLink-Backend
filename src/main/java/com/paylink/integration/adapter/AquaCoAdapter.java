@@ -140,19 +140,41 @@ public class AquaCoAdapter extends AbstractHttpBillerAdapter {
             return List.of();
         }
         Document doc = parseXmlDocument(rawContent);
+        Element root = doc.getDocumentElement();
+        String rootName = (root != null) ? root.getLocalName() : null;
         NodeList nodes = doc.getElementsByTagNameNS("*", "Transaction");
+        if (!"AquaCoSettlementReport".equals(rootName) && nodes.getLength() == 0) {
+            throw new InvalidRequestException("Invalid AquaCo XML settlement report structure");
+        }
         List<SettlementRecord> records = new ArrayList<>();
         for (int i = 0; i < nodes.getLength(); i++) {
             Element tx = (Element) nodes.item(i);
+            String paymentRef = extractChildText(tx, "ExternalTxnId", "");
+            if (paymentRef.isBlank()) {
+                throw new InvalidRequestException("Missing ExternalTxnId in AquaCo XML settlement record");
+            }
+            String rawAmount = extractChildText(tx, "PaidAmount", "");
+            if (rawAmount.isBlank()) {
+                throw new InvalidRequestException("Missing PaidAmount in AquaCo XML settlement record");
+            }
+            BigDecimal amount;
+            try {
+                amount = parseMoney(rawAmount);
+            } catch (NumberFormatException ex) {
+                throw new InvalidRequestException("Invalid PaidAmount in AquaCo XML settlement record: " + rawAmount);
+            }
+            if (amount.compareTo(BigDecimal.ZERO) <= 0) {
+                throw new InvalidRequestException("Settlement PaidAmount must be positive: " + rawAmount);
+            }
             String outcome = extractChildText(tx, "PaymentOutcome", "");
             BillerResult status = "CONFIRMED".equalsIgnoreCase(outcome)
                     ? BillerResult.SUCCESS
                     : BillerResult.FAILED;
             records.add(new SettlementRecord(
                     BILLER_CODE,
-                    extractChildText(tx, "ExternalTxnId", ""),
+                    paymentRef,
                     extractChildText(tx, "AquaReceiptNo", ""),
-                    parseMoney(extractChildText(tx, "PaidAmount", "0.00")),
+                    amount,
                     extractChildText(tx, "CurrencyCode", "EGP"),
                     status,
                     parseInstantOrNow(extractChildText(tx, "ConfirmedAt", ""))
