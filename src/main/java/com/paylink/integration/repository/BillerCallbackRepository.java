@@ -21,5 +21,11 @@ public interface BillerCallbackRepository extends JpaRepository<BillerCallback, 
             CallbackProcessingStatus processingStatus
     );
 
+    boolean existsByBillerIdAndCallbackReferenceAndProcessingStatus(
+            Long billerId,
+            String callbackReference,
+            CallbackProcessingStatus processingStatus
+    );
+
     List<BillerCallback> findByCallbackReferenceOrderByReceivedAtAsc(String callbackReference);
 }
