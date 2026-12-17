@@ -68,3 +68,34 @@ jobs:
 
       - name: Build Mock TopUpNet Docker Image
         run: docker build -t paylink-mock-topupnet:latest ./mock-billers/topupnet
+
+  deploy-local:
+    needs: build-lint-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Tag Current Backend Image as Previous
+        run: |
+          PROJECT_NAME="$(docker compose config | awk '/^name:/ {print $2; exit}' | tr -d '\r')"
+          APP_IMAGE="${PROJECT_NAME}-app"
+          if docker image inspect "${APP_IMAGE}:latest" >/dev/null 2>&1; then
+            docker tag "${APP_IMAGE}:latest" "${APP_IMAGE}:previous"
+            echo "Tagged ${APP_IMAGE}:latest as ${APP_IMAGE}:previous"
+          else
+            echo "No existing ${APP_IMAGE}:latest image found (first deploy); skipping :previous tag."
+          fi
+
+      - name: Deploy Stack with Docker Compose
+        run: docker compose up -d --build
+
+      - name: Run Post-Deploy Health Check
+        id: healthcheck
+        run: ./scripts/healthcheck.sh
+
+      - name: Rollback on Failed Health Check
+        if: failure() && steps.healthcheck.outcome == 'failure'
+        run: ./scripts/rollback.sh
