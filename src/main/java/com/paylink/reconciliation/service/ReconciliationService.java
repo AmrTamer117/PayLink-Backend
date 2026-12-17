@@ -2,7 +2,9 @@ package com.paylink.reconciliation.service;
 
 import com.paylink.biller.model.Biller;
 import com.paylink.biller.service.CatalogService;
+import com.paylink.common.exception.BusinessConflictException;
 import com.paylink.common.exception.InvalidRequestException;
+import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.kafka.KafkaTopics;
 import com.paylink.common.model.BillerResult;
 import com.paylink.common.service.AuditService;
@@ -11,6 +13,8 @@ import com.paylink.integration.service.BillerGatewayService;
 import com.paylink.payment.dto.PaymentResponse;
 import com.paylink.payment.model.PaymentStatus;
 import com.paylink.payment.service.PaymentService;
+import com.paylink.reconciliation.dto.ReconciliationItemResponse;
+import com.paylink.reconciliation.dto.ReconciliationReportResponse;
 import com.paylink.reconciliation.event.ReconciliationRequestedEvent;
 import com.paylink.reconciliation.model.ReconciliationItem;
 import com.paylink.reconciliation.model.ReconciliationReport;
@@ -22,6 +26,7 @@ import com.paylink.reconciliation.repository.ReconciliationReportRepository;
 import com.paylink.reconciliation.repository.SettlementFileRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Sort;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -55,6 +60,7 @@ public class ReconciliationService {
     private static final int MAX_FILE_NAME_LENGTH = 255;
     private static final int MAX_BILLER_REF_LENGTH = 100;
     private static final int MAX_ERROR_LENGTH = 2000;
+    private static final int MAX_REVIEW_NOTE_LENGTH = 500;
 
     private final SettlementFileRepository settlementFileRepository;
     private final ReconciliationReportRepository reconciliationReportRepository;
@@ -284,6 +290,83 @@ public class ReconciliationService {
         );
 
         return savedReport;
+    }
+
+    /**
+     * Lists all persisted reconciliation reports ordered newest-first with their discrepancy items.
+     */
+    @Transactional(readOnly = true)
+    public List<ReconciliationReportResponse> listReports() {
+        List<ReconciliationReport> reports = reconciliationReportRepository.findAll(
+                Sort.by(Sort.Order.desc("createdAt"), Sort.Order.desc("id"))
+        );
+        return reports.stream()
+                .map(report -> ReconciliationReportResponse.from(
+                        report, reconciliationItemRepository.findByReportIdOrderByIdAsc(report.getId())
+                ))
+                .toList();
+    }
+
+    /**
+     * Retrieves a single reconciliation report and its discrepancy items by report identifier.
+     */
+    @Transactional(readOnly = true)
+    public ReconciliationReportResponse getReport(Long reportId) {
+        ReconciliationReport report = reconciliationReportRepository.findById(reportId)
+                .orElseThrow(() -> new ResourceNotFoundException("Reconciliation report not found: " + reportId));
+        List<ReconciliationItem> items = reconciliationItemRepository.findByReportIdOrderByIdAsc(report.getId());
+        return ReconciliationReportResponse.from(report, items);
+    }
+
+    /**
+     * Marks an {@code OPEN} reconciliation discrepancy item as {@link ReviewStatus#REVIEWED},
+     * persisting the authenticated reviewer, note, and timestamp and writing an audit log record
+     * without changing any wallet balance, ledger row, or payment status (OQ-58, NFR-07).
+     */
+    @Transactional
+    public ReconciliationItemResponse reviewItem(Long itemId, Long reviewerUserId, String reviewNote) {
+        if (reviewerUserId == null) {
+            throw new InvalidRequestException("Authenticated reviewer userId is required");
+        }
+        if (reviewNote == null || reviewNote.isBlank()) {
+            throw new InvalidRequestException("reviewNote is required");
+        }
+
+        ReconciliationItem item = reconciliationItemRepository.findById(itemId)
+                .orElseThrow(() -> new ResourceNotFoundException("Reconciliation item not found: " + itemId));
+
+        ReviewStatus previousStatus = item.getReviewStatus();
+        if (previousStatus == ReviewStatus.REVIEWED) {
+            throw new BusinessConflictException(
+                    "RECONCILIATION_ITEM_ALREADY_REVIEWED",
+                    "Reconciliation item " + itemId + " has already been reviewed"
+            );
+        }
+
+        String sanitizedNote = truncate(reviewNote.trim(), MAX_REVIEW_NOTE_LENGTH);
+        item.setReviewStatus(ReviewStatus.REVIEWED);
+        item.setReviewedBy(reviewerUserId);
+        item.setReviewNote(sanitizedNote);
+        item.setReviewedAt(clock.instant());
+        ReconciliationItem saved = reconciliationItemRepository.save(item);
+
+        auditService.record(
+                reviewerUserId,
+                "RECONCILIATION_ITEM_REVIEWED",
+                "RECONCILIATION_ITEM",
+                saved.getId(),
+                Map.of("reviewStatus", previousStatus.name()),
+                Map.of(
+                        "reviewStatus", saved.getReviewStatus().name(),
+                        "reviewedBy", reviewerUserId,
+                        "reviewedAt", saved.getReviewedAt().toString(),
+                        "paymentReference", saved.getPaymentReference(),
+                        "discrepancyType", saved.getDiscrepancyType()
+                ),
+                sanitizedNote
+        );
+
+        return ReconciliationItemResponse.from(saved);
     }
 
     private void flagStatusMismatchIfAbsent(
