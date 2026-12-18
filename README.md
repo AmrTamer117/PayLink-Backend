@@ -23,7 +23,9 @@ Once healthy:
 - **API Base URL:** `http://localhost:8080`
 - **Swagger UI:** `http://localhost:8080/swagger-ui.html`
 - **OpenAPI 3.1 Spec:** `http://localhost:8080/v3/api-docs.yaml` (exported & validated in [docs/openapi.yaml](docs/openapi.yaml))
+- **Apache Kafka Broker (KRaft):** `localhost:29092` (host) / `kafka:9092` (Docker network)
 - **Mock Billers:** ElectroCo (`http://localhost:8081`), AquaCo (`http://localhost:8082`), TopUpNet (`http://localhost:8083`)
+- **Rollback Command:** `./scripts/rollback.sh` (restores the `:previous` backend image without deleting database volumes; see [docs/deployment.md](docs/deployment.md))
 
 ### Optional: Start the Simple Test UI
 
@@ -38,9 +40,9 @@ Open `http://localhost:5173` (proxied to `http://127.0.0.1:8080`).
 
 | Role | Phone Number | Password | Notes |
 | :--- | :--- | :--- | :--- |
-| `ADMIN` | `01000000001` | `Admin@123` | Catalog CRUD, promotions, reconciliation, support queries |
-| `SUPPORT` | `01000000002` | `Support@123` | Payment lookup, customer balance inspection, reconciliation review |
-| `AGENT` | `01000000003` | `Agent@123` | Cash top-up deposits into customer wallets |
+| `ADMIN` | `01000000001` | `Admin@PayLink2026!` | Catalog CRUD, promotions, reconciliation, support queries |
+| `SUPPORT` | `01000000002` | `Support@PayLink2026!` | Payment lookup, customer balance inspection, reconciliation review |
+| `AGENT` | `01000000003` | `Agent@PayLink2026!` | Cash top-up deposits into customer wallets |
 | `CUSTOMER` | Register via `POST /api/v1/auth/register` | User-chosen | Starts as `BASIC` (5,000 EGP/day) with 0.00 EGP wallet |
 
 ---
