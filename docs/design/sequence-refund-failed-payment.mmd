@@ -1,77 +1,86 @@
 sequenceDiagram
     autonumber
 
-    participant BG as BillerGatewayServiceImpl
-    participant EP as EventPublisher
-    participant PS as PaymentServiceImpl
+    participant BG as BillerGatewayService
+    participant BL as BillerResultEventListener
+    participant PS as PaymentService
+    participant PTS as PaymentTransitionService
     participant PR as PaymentRepository
-    participant WS as WalletServiceImpl
-    participant LR as LedgerRepository
+    participant WS as WalletService
+    participant LR as LedgerEntryRepository
     participant AS as AuditService
-    participant NS as NotificationServiceImpl
+    participant KP as KafkaEventPublisher
+    participant K as Kafka (paylink.payment-events)
+    participant NL as NotificationKafkaListener
+    participant NS as NotificationService
     participant C as Customer
 
-    Note over BG,PS: A confirmed biller refusal is received, including a late refusal for an Unknown payment.
+    Note over BG,PS: Confirmed biller refusal arrives via sync refusal (AquaCo/ElectroCo), TopUpNet signed callback, RetryUnknownPaymentCommand, or ReconciliationService.
 
-    BG->>EP: publish(BillerResultReceived: Failed)
-    EP-->>PS: Deliver BillerResultReceived
+    opt Asynchronous callback path (TopUpNet)
+        BG->>BL: publish(BillerResultReceived: FAILED)
+        BL->>PS: resolveFromCallbackOrRecon(ref, FAILED, reason)
+    end
 
-    PS->>PR: Retrieve Payment by reference
-    PR-->>PS: Payment and current state
+    PS->>PR: findByReference(reference)
+    PR-->>PS: Payment and current PaymentStatus
 
-    alt State is SentToBiller or Unknown
+    alt State is SENT_TO_BILLER or UNKNOWN
 
-        Note over PS,PR: Valid transitions: SentToBiller -> Failed or Unknown -> Failed.
+        Note over PS,PTS: Validated by PaymentState: SentToBiller -> Failed or Unknown -> Failed.
 
-        PS->>PR: Persist transition to Failed
-        PR-->>PS: Failed transition saved
+        PS->>PTS: transition(payment, FAILED, event, reason)
+        PTS->>PR: Persist FAILED state and PAYMENT_TRANSITION
+        PR-->>PTS: FAILED transition saved
 
-        PS->>WS: release() - full held amount
-        WS->>LR: Append paired RELEASE ledger entries
+        PS->>WS: releaseHold(fundingWalletId, paymentId, actorId, totalAmount, reason)
+        WS->>LR: Lock wallet (PESSIMISTIC_WRITE) & append paired RELEASE entries (-HELD, +AVAILABLE)
 
         alt Ledger persistence successful
 
-            LR-->>WS: Ledger entries saved
+            LR-->>WS: Immutable ledger entries saved
 
-            WS->>AS: record(actor, RELEASE, Payment, reason)
+            WS->>AS: record(actorId, "RELEASE", "WALLET", walletId, reason)
 
             alt Audit persistence successful
 
-                AS-->>WS: Audit record saved
-                WS-->>PS: Full amount released
+                AS-->>WS: Immutable audit_log row saved
+                WS-->>PS: Full held amount released
 
-                PS->>PR: Persist transition Failed -> Refunded
-                PR-->>PS: Refunded transition saved
+                PS->>PTS: transition(payment, REFUNDED, "HOLD_RELEASED", reason)
+                PTS->>PR: Persist FAILED -> REFUNDED and PAYMENT_TRANSITION
+                PR-->>PTS: REFUNDED transition saved
 
-                PS->>EP: publish(PaymentFailed)
-                EP-->>NS: Deliver PaymentFailed asynchronously
+                PS->>KP: publish(PaymentFailedEvent)
+                KP->>KP: Register TransactionSynchronization.afterCommit()
 
-                NS-->>C: Send SMS and Push confirming failure and full refund
+                Note over PS,AS: PostgreSQL transaction commits atomically.
+
+                KP->>K: Send PaymentNotificationEvent (post-commit)
+                K-->>NL: Consume (groupId: paylink-notifications)
+                NL->>NS: onPaymentFailed(event)
+                NS-->>C: Send bilingual SMS and Push confirming failure and full hold release
 
             else Audit persistence failed
 
-                AS-->>WS: Audit write failed
-
-                Note over PS,AS: Roll back the entire transaction, including Failed transition and ledger postings. No notification event is published.
+                AS--xWS: RuntimeException
+                Note over PS,AS: Entire @Transactional boundary rolls back (FAILED transition + RELEASE ledger rows). No Kafka event is published.
 
             end
 
         else Ledger persistence failed
 
-            LR-->>WS: Ledger write failed
-
-            Note over PS,LR: Roll back the entire transaction. No financial or payment-state changes remain committed.
+            LR--xWS: DataAccessException
+            Note over PS,LR: Entire @Transactional boundary rolls back. No financial or payment-state changes remain committed.
 
         end
 
-    else Payment already final or invalid state
+    else Payment already terminal (COMPLETED / REJECTED / REFUNDED) or invalid state
 
-        Note over PS,PR: Reject or ignore the result. Do not release funds again or overwrite a final state.
+        Note over PS,PR: Reject or ignore the duplicate/late refusal. Never double-release funds or overwrite a terminal state.
 
     end
 
-    Note over PR,LR: PAYMENT and PAYMENT_TRANSITION record state history. LEDGER_ENTRY contains immutable paired postings&#59; balances are derived from ledger entries.
-
-    Note over WS,AS: Release the full amount to the original funding wallet (PAYMENT.funding_wallet_id). No service-fee income or agent commission is credited. No Refund entity or REFUND_REQUEST is used.
-
-    Note over EP,NS: PaymentFailed is published only after successful commit. Notification delivery is asynchronous and cannot undo the refund.
+    Note over PR,LR: PAYMENT and PAYMENT_TRANSITION store full state history. LEDGER_ENTRY and AUDIT_LOG are protected by PostgreSQL V2 immutability triggers.
+    Note over WS,AS: Full totalAmount returns to PAYMENT.funding_wallet_id. No FEE_INCOME is credited. No REFUND_REQUEST row is created for automatic refusal refunds.
+    Note over KP,NS: Notification delivery is asynchronous via Kafka. An SMS/Push provider outage cannot undo the committed refund.

@@ -9,25 +9,14 @@ erDiagram
         string password_hash
         string national_id UK
         string preferred_language
-        string verification_level
         string status
         boolean is_manually_blocked
         datetime blocked_until
-        string shop_name
-        string terminal_id UK
         datetime last_login_at
         datetime created_at
-    }
-
-    REFRESH_TOKEN {
-        bigint id PK
-        bigint user_id FK
-        string token_hash UK
-        string device_info
-        boolean revoked
-        datetime expires_at
-        datetime revoked_at
-        datetime created_at
+        string verification_level
+        string shop_name
+        string terminal_id UK
     }
 
     WALLET {
@@ -35,6 +24,7 @@ erDiagram
         bigint user_id FK
         string wallet_type
         string currency
+        bigint version
         datetime created_at
     }
 
@@ -55,7 +45,7 @@ erDiagram
     BILLER {
         bigint id PK
         string code UK
-        string name
+        string name UK
         string category
         string integration_type
         int timeout_seconds
@@ -150,7 +140,9 @@ erDiagram
         string biller_reference
         string last_biller_response
         int unknown_retry_count
+        datetime unknown_since
         datetime next_retry_at
+        bigint version
         datetime created_at
         datetime completed_at
         datetime updated_at
@@ -274,15 +266,12 @@ erDiagram
         datetime updated_at
     }
 
-    %% AUTHENTICATION & SESSIONS
-    APP_USER ||--o{ REFRESH_TOKEN : holds
-
-    %% ACCOUNTS AND WALLETS
+    %% ACCOUNTS AND WALLETS (20 PostgreSQL tables; JWT auth is stateless - no REFRESH_TOKEN table)
     APP_USER o|--o| WALLET : owns
     WALLET ||--o{ LEDGER_ENTRY : records
     APP_USER o|--o{ LEDGER_ENTRY : performs
 
-    %% BILLER CATALOG
+    %% BILLER CATALOG & PRICING
     BILLER ||--o{ SERVICE : provides
     SERVICE ||--o{ INPUT_FIELD : requires
     SERVICE ||--o{ FEE_RULE : has
@@ -313,7 +302,7 @@ erDiagram
     BILLER ||--o{ BILLER_CALLBACK : sends
     PAYMENT o|--o{ BILLER_CALLBACK : receives
 
-    %% REFUNDS
+    %% REFUNDS (schema table present; automatic failure refund releases hold directly)
     PAYMENT ||--o{ REFUND_REQUEST : has
     APP_USER ||--o{ REFUND_REQUEST : requests
     APP_USER o|--o{ REFUND_REQUEST : reviews
@@ -323,7 +312,7 @@ erDiagram
     APP_USER ||--o{ NOTIFICATION : receives
     PAYMENT o|--o{ NOTIFICATION : triggers
 
-    %% AUDIT LOGGING
+    %% AUDIT LOGGING (append-only via V2 trigger)
     APP_USER o|--o{ AUDIT_LOG : performs
 
     %% RECONCILIATION
