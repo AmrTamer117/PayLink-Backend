@@ -56,6 +56,7 @@ public class ReconciliationController {
     @ApiResponses({
             @ApiResponse(responseCode = "202", description = "Settlement file accepted and queued for reconciliation"),
             @ApiResponse(responseCode = "400", description = "Invalid request parameters"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
             @ApiResponse(responseCode = "403", description = "Support or Admin role required"),
             @ApiResponse(responseCode = "404", description = "Active biller not found"),
             @ApiResponse(responseCode = "422", description = "Malformed settlement file persisted with status FAILED")
@@ -84,6 +85,7 @@ public class ReconciliationController {
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Reconciliation reports retrieved"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
             @ApiResponse(responseCode = "403", description = "Support or Admin role required")
     })
     public ResponseEntity<List<ReconciliationReportResponse>> listReports() {
@@ -98,6 +100,7 @@ public class ReconciliationController {
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Reconciliation report retrieved"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
             @ApiResponse(responseCode = "403", description = "Support or Admin role required"),
             @ApiResponse(responseCode = "404", description = "Reconciliation report not found")
     })
@@ -115,6 +118,7 @@ public class ReconciliationController {
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Reconciliation item marked REVIEWED"),
             @ApiResponse(responseCode = "400", description = "Missing or invalid review note"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
             @ApiResponse(responseCode = "403", description = "Support or Admin role required"),
             @ApiResponse(responseCode = "404", description = "Reconciliation item not found"),
             @ApiResponse(responseCode = "409", description = "Reconciliation item has already been reviewed")

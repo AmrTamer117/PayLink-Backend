@@ -1,3 +1,7 @@
+/**
+ * Typed PayLink REST API client aligned with the authoritative OpenAPI 3.1 contract
+ * in docs/openapi.yaml (live JSON: /v3/api-docs, live YAML: /v3/api-docs.yaml).
+ */
 import type {
   AccountProfileResponse,
   AuthResponse,

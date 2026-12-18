@@ -1,0 +1,2092 @@
+openapi: 3.1.0
+info:
+  title: PayLink Digital Bill Payment & Wallet API
+  description: |-
+    Authoritative OpenAPI 3.1 specification for the PayLink modular monolith backend (Java 21 / Spring Boot 4.2 / PostgreSQL 16 / Apache Kafka 3.9).
+
+    **Conventions & Guarantees:**
+    - **Authentication:** Stateless JWT Bearer tokens (`Authorization: Bearer <token>`, 15-minute TTL) for roles `CUSTOMER`, `AGENT`, `SUPPORT`, and `ADMIN`.
+    - **Money Precision (NFR-02):** All monetary amounts are exact 2-decimal `EGP` values backed by PostgreSQL `NUMERIC(19,2)` and an append-only immutable `ledger_entry` table.
+    - **Idempotency (FR-10):** `POST /api/v1/payments` requires an `Idempotency-Key` header.
+    - **Error Envelopes:** Most endpoints return `ApiError` (`errorCode`, `details`); Biller Catalog validation/not-found/conflict responses return `CatalogError` (`error`, `fieldErrors`).
+  contact:
+    name: PayLink Engineering Team
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+  version: 1.0.0
+servers:
+- url: http://localhost:8080
+  description: Local Docker Compose / Spring Boot development server
+security:
+- bearerAuth: []
+tags:
+- name: Authentication
+  description: Customer registration and JWT authentication endpoints
+- name: Accounts
+  description: Authenticated user account profile and tier limits
+- name: Wallets
+  description: "Wallet balances, immutable ledger history, card top-up, and agent\
+    \ cash deposits"
+- name: Biller Catalog
+  description: Customer biller browsing and Admin biller/service management
+- name: Promotions
+  description: Admin promotional zero-fee campaign windows
+- name: Payments
+  description: "Bill inquiry quotes, idempotent payments, customer history, and Support\
+    \ lookup"
+- name: Notifications
+  description: Customer notification receipts and delivery statuses (EN/AR)
+- name: Reconciliation
+  description: "Daily biller settlement ingestion (Kafka), reports, and Support discrepancy\
+    \ review"
+- name: Biller Callbacks
+  description: HMAC-SHA256 authenticated asynchronous biller webhook callbacks
+paths:
+  /api/v1/admin/billers/{id}:
+    put:
+      tags:
+      - Biller Catalog
+      summary: Update an existing biller
+      description: Admin only. Updates biller metadata.
+      operationId: updateBiller
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBillerRequest"
+        required: true
+      responses:
+        "200":
+          description: Biller updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BillerDetailResponse"
+        "400":
+          description: Invalid biller payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Biller not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+        "409":
+          description: Duplicate biller code conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+      security:
+      - bearerAuth: []
+  /api/v1/wallets/me/top-up/card:
+    post:
+      tags:
+      - Wallets
+      summary: Top up customer wallet by card
+      description: "Validates amount within [TOPUP_MIN_AMOUNT, TOPUP_MAX_AMOUNT],\
+        \ simulates card authorization (cards ending in 0000 or simulateFailure=true\
+        \ decline cleanly), and appends TOP_UP + AUDIT_LOG."
+      operationId: topUpByCard
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CardTopUpRequest"
+        required: true
+      responses:
+        "201":
+          description: Wallet topped up successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopUpResponse"
+        "400":
+          description: Validation or top-up bounds error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "422":
+          description: Card authorization declined
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/reconciliation/run:
+    post:
+      tags:
+      - Reconciliation
+      summary: Submit a biller settlement file and trigger reconciliation (FR-26)
+      description: "Parses the settlement file through the biller adapter, persists\
+        \ the SettlementFile, and publishes ReconciliationRequestedEvent to Kafka\
+        \ after commit. Malformed files are persisted as FAILED without changing any\
+        \ payment or wallet state (OQ-59)."
+      operationId: runReconciliation
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunReconciliationRequest"
+        required: true
+      responses:
+        "202":
+          description: Settlement file accepted and queued for reconciliation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettlementFileResponse"
+        "400":
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Active biller not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "422":
+          description: Malformed settlement file persisted with status FAILED
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettlementFileResponse"
+      security:
+      - bearerAuth: []
+  /api/v1/payments:
+    post:
+      tags:
+      - Payments
+      summary: Execute an idempotent bill payment
+      description: "Requires Idempotency-Key header. Enforces inquiry TTL, full-amount\
+        \ payment (OQ-21), mandatory FR-18 single/daily limits, wallet hold, biller\
+        \ dispatch, and capture/release."
+      operationId: createPayment
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: Unique per-customer idempotency key
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePaymentRequest"
+        required: true
+      responses:
+        "201":
+          description: Payment processed or idempotently replayed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaymentResponse"
+        "400":
+          description: "Missing Idempotency-Key, expired inquiry, or partial amount"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: "Inquiry, biller, or wallet not found"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: Idempotency-Key reused with different payload or inquiry consumed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "422":
+          description: FR-18 payment limit exceeded or insufficient wallet funds
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/inquiries:
+    post:
+      tags:
+      - Payments
+      summary: Create a bill inquiry quote (5-minute TTL)
+      description: "Validates active biller/service & inputs, queries biller (or accepts\
+        \ top-up amount), computes PayLink service fee, and locks quote for INQUIRY_TTL_MINUTES."
+      operationId: createInquiry
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateInquiryRequest"
+        required: true
+      responses:
+        "201":
+          description: Bill inquiry created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BillInquiryResponse"
+        "400":
+          description: Invalid inputs or amount
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: "Active biller, service, or bill not found"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "502":
+          description: Upstream biller integration error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "504":
+          description: Upstream biller timeout
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/callbacks/topupnet:
+    post:
+      tags:
+      - Biller Callbacks
+      summary: Receive signed TopUpNet asynchronous payment callback
+      description: "Verifies X-TopUpNet-Signature (HMAC-SHA256), persists BillerCallback,\
+        \ ignores duplicates idempotently with HTTP 200, and emits BillerResultReceived\
+        \ to Payment Processing."
+      operationId: handleTopUpNetCallback
+      parameters:
+      - name: X-TopUpNet-Signature
+        in: header
+        description: Hex-encoded HMAC-SHA256 signature of the raw UTF-8 callback body
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: string
+              format: byte
+      responses:
+        "200":
+          description: Callback processed or duplicate ignored idempotently
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CallbackAckResponse"
+        "400":
+          description: Malformed or unsupported callback payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: Missing or invalid HMAC signature (INVALID_SIGNATURE)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security: []
+  /api/v1/auth/register:
+    post:
+      tags:
+      - Authentication
+      summary: Register a new Basic customer account
+      description: "Creates a new BASIC customer account and paired EGP wallet, returning\
+        \ a JWT access token."
+      operationId: register
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+        required: true
+      responses:
+        "201":
+          description: Customer registered successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          description: "Invalid phone number, password, or request payload"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: Phone number or email already registered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security: []
+  /api/v1/auth/login:
+    post:
+      tags:
+      - Authentication
+      summary: Authenticate with phone number and password
+      description: Validates credentials and returns a stateless JWT access token.
+      operationId: login
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+        required: true
+      responses:
+        "200":
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          description: Invalid login payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security: []
+  /api/v1/agent/wallets/{customerId}/top-up/cash:
+    post:
+      tags:
+      - Wallets
+      summary: Deposit cash into a customer wallet (Agent)
+      description: "Validates amount bounds and credits the target customer wallet\
+        \ with TopUpMethod.AGENT_CASH, performedByUserId = agentId, and an atomic\
+        \ AUDIT_LOG entry."
+      operationId: topUpByAgentCash
+      parameters:
+      - name: customerId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentCashTopUpRequest"
+        required: true
+      responses:
+        "201":
+          description: Cash deposit credited to customer wallet
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopUpResponse"
+        "400":
+          description: Validation or top-up bounds error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Target customer or wallet not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/admin/promotions:
+    get:
+      tags:
+      - Promotions
+      summary: List all promotions
+      description: Returns all configured promotional fee-waiver windows across billers.
+      operationId: getPromotions
+      responses:
+        "200":
+          description: Promotions retrieved
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PromotionResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - Promotions
+      summary: Create a zero-fee promotional window for a biller
+      description: Creates an active or scheduled promotional fee waiver (0.00 EGP
+        service fee) for a biller.
+      operationId: createPromotion
+      parameters:
+      - name: X-Admin-User-Id
+        in: header
+        description: Optional fallback admin user ID header when principal lacks userId
+        required: false
+        schema:
+          type: integer
+          format: int64
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePromotionRequest"
+        required: true
+      responses:
+        "201":
+          description: Promotion created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PromotionResponse"
+        "400":
+          description: Invalid promotion payload or date range
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Biller not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/admin/billers:
+    post:
+      tags:
+      - Biller Catalog
+      summary: Create a new biller
+      description: Admin only. Creates a new active biller and optional services.
+      operationId: createBiller
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBillerRequest"
+        required: true
+      responses:
+        "201":
+          description: Biller created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BillerDetailResponse"
+        "400":
+          description: Invalid biller payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          description: Biller code already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+      security:
+      - bearerAuth: []
+  /api/v1/admin/billers/{billerId}/services:
+    post:
+      tags:
+      - Biller Catalog
+      summary: Add a service with input field definitions to an active biller
+      description: Admin only.
+      operationId: addService
+      parameters:
+      - name: billerId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateServiceRequest"
+        required: true
+      responses:
+        "201":
+          description: Service created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceResponse"
+        "400":
+          description: Invalid service or amount range
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Biller not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+        "409":
+          description: Service conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+      security:
+      - bearerAuth: []
+  /api/v1/reconciliation/items/{itemId}/review:
+    patch:
+      tags:
+      - Reconciliation
+      summary: "Mark a reconciliation discrepancy item as reviewed (OQ-58, NFR-07)"
+      description: "Marks an OPEN discrepancy item as REVIEWED, recording the authenticated\
+        \ Support/Admin reviewer, note, timestamp, and an audit log entry without\
+        \ changing wallet or payment state."
+      operationId: reviewItem
+      parameters:
+      - name: itemId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewReconciliationItemRequest"
+        required: true
+      responses:
+        "200":
+          description: Reconciliation item marked REVIEWED
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReconciliationItemResponse"
+        "400":
+          description: Missing or invalid review note
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Reconciliation item not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: Reconciliation item has already been reviewed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/admin/services/{serviceId}/disable:
+    patch:
+      tags:
+      - Biller Catalog
+      summary: Disable an active service
+      description: Admin only.
+      operationId: disableService
+      parameters:
+      - name: serviceId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: reason
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        "200":
+          description: Service disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Service not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+      security:
+      - bearerAuth: []
+  /api/v1/admin/billers/{id}/disable:
+    patch:
+      tags:
+      - Biller Catalog
+      summary: Disable a biller and its active services
+      description: Admin only.
+      operationId: disableBiller
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: reason
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        "200":
+          description: Biller disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BillerDetailResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Biller not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+      security:
+      - bearerAuth: []
+  /api/v1/wallets/{customerId}:
+    get:
+      tags:
+      - Wallets
+      summary: Get a customer's wallet balance (owner or Support)
+      description: Allows the wallet owner or Support (read-only) to inspect balance.
+        Cross-customer access returns 403 Forbidden.
+      operationId: getCustomerWallet
+      parameters:
+      - name: customerId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        "200":
+          description: Customer wallet balance retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WalletBalanceDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Customer wallet not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/wallets/me:
+    get:
+      tags:
+      - Wallets
+      summary: Get current customer wallet balance
+      description: Returns exact scale-2 availableBalance and heldBalance in EGP summed
+        from ledger_entry.
+      operationId: getMyWallet
+      responses:
+        "200":
+          description: Wallet balance retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WalletBalanceDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+      security:
+      - bearerAuth: []
+  /api/v1/wallets/me/transactions:
+    get:
+      tags:
+      - Wallets
+      summary: List current customer wallet transactions
+      description: "Returns reverse-chronological (created_at DESC, id DESC) paginated\
+        \ ledger entries, filterable by entryType and ISO-8601 date range (from/to)."
+      operationId: getMyTransactions
+      parameters:
+      - name: page
+        in: query
+        description: Zero-based page index
+        required: false
+        schema:
+          type: integer
+          format: int32
+          default: 0
+      - name: size
+        in: query
+        description: "Page size (default 20, max 100)"
+        required: false
+        schema:
+          type: integer
+          format: int32
+          default: 20
+      - name: entryType
+        in: query
+        description: Optional transaction type filter
+        required: false
+        schema:
+          type: string
+          enum:
+          - TOP_UP
+          - HOLD
+          - RELEASE
+          - CHARGE
+          - REFUND
+          - FEE_INCOME
+          - COMMISSION
+      - name: from
+        in: query
+        description: Optional inclusive start timestamp (ISO-8601 UTC)
+        required: false
+        schema:
+          type: string
+          format: date-time
+      - name: to
+        in: query
+        description: Optional inclusive end timestamp (ISO-8601 UTC)
+        required: false
+        schema:
+          type: string
+          format: date-time
+      responses:
+        "200":
+          description: Paginated ledger history retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PagedTransactionHistoryResponse"
+        "400":
+          description: Invalid pagination or date range parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+      security:
+      - bearerAuth: []
+  /api/v1/support/payments/{reference}:
+    get:
+      tags:
+      - Payments
+      summary: Search full payment audit trail by reference (FR-20)
+      description: "Returns payment record, full PaymentTransition timeline with sanitized\
+        \ biller responses, and linked immutable LedgerEntry rows."
+      operationId: getSupportPaymentDetails
+      parameters:
+      - name: reference
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          description: Full payment details retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SupportPaymentDetailResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Payment reference not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/reconciliation/reports:
+    get:
+      tags:
+      - Reconciliation
+      summary: List daily reconciliation reports (FR-26)
+      description: Returns all saved reconciliation reports ordered newest-first with
+        their discrepancy items.
+      operationId: listReports
+      responses:
+        "200":
+          description: Reconciliation reports retrieved
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ReconciliationReportResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+      security:
+      - bearerAuth: []
+  /api/v1/reconciliation/reports/{id}:
+    get:
+      tags:
+      - Reconciliation
+      summary: Get a reconciliation report by ID (FR-26)
+      description: Returns a single reconciliation report and its discrepancy items.
+      operationId: getReport
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        "200":
+          description: Reconciliation report retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReconciliationReportResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Reconciliation report not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/payments/me:
+    get:
+      tags:
+      - Payments
+      summary: List authenticated customer's payments
+      description: Returns reverse-chronological paginated customer payments.
+      operationId: getMyPayments
+      parameters:
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int32
+          default: 0
+      - name: size
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int32
+          default: 20
+      responses:
+        "200":
+          description: Paginated payments retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PagedPaymentResponse"
+        "400":
+          description: Invalid pagination parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+      security:
+      - bearerAuth: []
+  /api/v1/notifications/me:
+    get:
+      tags:
+      - Notifications
+      summary: List the authenticated customer's notification receipts and delivery
+        statuses
+      description: "Returns SMS, PUSH, and EMAIL delivery receipts in EN or AR owned\
+        \ by the authenticated customer."
+      operationId: getMyNotifications
+      responses:
+        "200":
+          description: Notification receipts retrieved
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/NotificationResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+      security:
+      - bearerAuth: []
+  /api/v1/inquiries/{id}:
+    get:
+      tags:
+      - Payments
+      summary: Get a bill inquiry by ID
+      description: Returns the customer's previously created bill inquiry quote.
+      operationId: getInquiry
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        "200":
+          description: Bill inquiry retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BillInquiryResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Inquiry not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/billers:
+    get:
+      tags:
+      - Biller Catalog
+      summary: List active billers grouped and optionally filtered by category
+      description: Requires any authenticated JWT role. Returns active billers grouped
+        by category and as a flat list.
+      operationId: listActiveBillers
+      parameters:
+      - name: category
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        "200":
+          description: Active billers retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategorizedBillersResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+      security:
+      - bearerAuth: []
+  /api/v1/billers/{id}:
+    get:
+      tags:
+      - Biller Catalog
+      summary: Get active biller details with active services and ordered input fields
+      description: Requires any authenticated JWT role. Returns active services and
+        dynamic form input metadata.
+      operationId: getActiveBiller
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        "200":
+          description: Biller details retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BillerDetailResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          description: Active biller not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogError"
+      security:
+      - bearerAuth: []
+  /api/v1/accounts/me:
+    get:
+      tags:
+      - Accounts
+      summary: Get authenticated account profile
+      description: "Returns the current user's profile, customer verificationLevel,\
+        \ and configured daily limit."
+      operationId: getMyProfile
+      responses:
+        "200":
+          description: Profile retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountProfileResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+components:
+  schemas:
+    UpdateBillerRequest:
+      type: object
+      properties:
+        code:
+          type: string
+          maxLength: 50
+          minLength: 0
+        name:
+          type: string
+          maxLength: 100
+          minLength: 0
+        category:
+          type: string
+          maxLength: 50
+          minLength: 0
+        integrationType:
+          type: string
+          minLength: 1
+        timeoutSeconds:
+          type: integer
+          format: int32
+          maximum: 120
+          minimum: 1
+        reason:
+          type: string
+      required:
+      - category
+      - code
+      - integrationType
+      - name
+      - timeoutSeconds
+    BillerDetailResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        code:
+          type: string
+        name:
+          type: string
+        category:
+          type: string
+        integrationType:
+          type: string
+        timeoutSeconds:
+          type: integer
+          format: int32
+        status:
+          type: string
+        services:
+          type: array
+          items:
+            $ref: "#/components/schemas/ServiceResponse"
+    InputFieldResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        fieldName:
+          type: string
+        displayName:
+          type: string
+        dataType:
+          type: string
+        required:
+          type: boolean
+        validationRule:
+          type: string
+        displayOrder:
+          type: integer
+          format: int32
+    ServiceResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        minAmount:
+          type: number
+        maxAmount:
+          type: number
+        status:
+          type: string
+        inputFields:
+          type: array
+          items:
+            $ref: "#/components/schemas/InputFieldResponse"
+    CardTopUpRequest:
+      type: object
+      properties:
+        amount:
+          type: number
+        cardNumber:
+          type: string
+          minLength: 1
+          pattern: "^[0-9]{12,19}$"
+        simulateFailure:
+          type: boolean
+      required:
+      - amount
+      - cardNumber
+    TopUpResponse:
+      type: object
+      properties:
+        entryId:
+          type: integer
+          format: int64
+        walletId:
+          type: integer
+          format: int64
+        amount:
+          type: number
+        topupMethod:
+          type: string
+          enum:
+          - CARD
+          - AGENT_CASH
+        availableBalance:
+          type: number
+        heldBalance:
+          type: number
+        currency:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    RunReconciliationRequest:
+      type: object
+      properties:
+        billerId:
+          type: integer
+          format: int64
+        businessDate:
+          type: string
+          format: date
+        content:
+          type: string
+        fileName:
+          type: string
+          maxLength: 255
+          minLength: 0
+        fileType:
+          type: string
+          maxLength: 20
+          minLength: 0
+      required:
+      - billerId
+      - businessDate
+      - content
+    SettlementFileResponse:
+      type: object
+      properties:
+        settlementFileId:
+          type: integer
+          format: int64
+        billerId:
+          type: integer
+          format: int64
+        fileType:
+          type: string
+        businessDate:
+          type: string
+          format: date
+        fileName:
+          type: string
+        checksum:
+          type: string
+        status:
+          type: string
+          enum:
+          - PROCESSED
+          - FAILED
+          - MISSING
+        recordCount:
+          type: integer
+          format: int32
+        errorMessage:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        processedAt:
+          type: string
+          format: date-time
+    CreatePaymentRequest:
+      type: object
+      properties:
+        inquiryId:
+          type: integer
+          format: int64
+        amount:
+          type: number
+      required:
+      - inquiryId
+    PaymentResponse:
+      type: object
+      properties:
+        paymentId:
+          type: integer
+          format: int64
+        reference:
+          type: string
+        inquiryId:
+          type: integer
+          format: int64
+        customerId:
+          type: integer
+          format: int64
+        billerId:
+          type: integer
+          format: int64
+        serviceId:
+          type: integer
+          format: int64
+        inputValues:
+          type: object
+          additionalProperties: {}
+        billAmount:
+          type: number
+        serviceFee:
+          type: number
+        totalAmount:
+          type: number
+        currency:
+          type: string
+        state:
+          type: string
+          enum:
+          - INITIATED
+          - FUNDS_HELD
+          - SENT_TO_BILLER
+          - UNKNOWN
+          - COMPLETED
+          - FAILED
+          - REFUNDED
+          - REJECTED
+        failureReason:
+          type: string
+        billerReference:
+          type: string
+        nextRetryAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+    CreateInquiryRequest:
+      type: object
+      properties:
+        billerId:
+          type: integer
+          format: int64
+        serviceId:
+          type: integer
+          format: int64
+        inputValues:
+          type: object
+          additionalProperties: {}
+        amount:
+          type: number
+      required:
+      - billerId
+      - inputValues
+      - serviceId
+    BillInquiryResponse:
+      type: object
+      properties:
+        inquiryId:
+          type: integer
+          format: int64
+        billerId:
+          type: integer
+          format: int64
+        billerCode:
+          type: string
+        billerName:
+          type: string
+        serviceId:
+          type: integer
+          format: int64
+        serviceName:
+          type: string
+        inputValues:
+          type: object
+          additionalProperties: {}
+        customerName:
+          type: string
+        billAmount:
+          type: number
+        serviceFee:
+          type: number
+        totalAmount:
+          type: number
+        currency:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+    CallbackAckResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        eventId:
+          type: string
+        reference:
+          type: string
+        message:
+          type: string
+    RegisterRequest:
+      type: object
+      properties:
+        fullName:
+          type: string
+          maxLength: 100
+          minLength: 2
+          pattern: "^[A-Za-z\\u0600-\\u06FF\\s]{2,100}$"
+        phoneNumber:
+          type: string
+          minLength: 1
+          pattern: "^01[0125][0-9]{8}$"
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          minLength: 0
+        password:
+          type: string
+          minLength: 1
+          pattern: "^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d).{8,100}$"
+        preferredLanguage:
+          type: string
+          enum:
+          - AR
+          - EN
+      required:
+      - email
+      - fullName
+      - password
+      - phoneNumber
+    AuthResponse:
+      type: object
+      properties:
+        accessToken:
+          type: string
+        tokenType:
+          type: string
+        expiresInSeconds:
+          type: integer
+          format: int64
+        userId:
+          type: integer
+          format: int64
+        fullName:
+          type: string
+        phoneNumber:
+          type: string
+        role:
+          type: string
+          enum:
+          - CUSTOMER
+          - AGENT
+          - SUPPORT
+          - ADMIN
+    LoginRequest:
+      type: object
+      properties:
+        phoneNumber:
+          type: string
+          minLength: 1
+          pattern: "^01[0125][0-9]{8}$"
+        password:
+          type: string
+          minLength: 1
+      required:
+      - password
+      - phoneNumber
+    AgentCashTopUpRequest:
+      type: object
+      properties:
+        amount:
+          type: number
+        reason:
+          type: string
+          maxLength: 255
+          minLength: 0
+      required:
+      - amount
+    CreatePromotionRequest:
+      type: object
+      properties:
+        billerId:
+          type: integer
+          format: int64
+        description:
+          type: string
+          maxLength: 255
+          minLength: 0
+        startDate:
+          type: string
+          format: date
+        endDate:
+          type: string
+          format: date
+        active:
+          type: boolean
+        reason:
+          type: string
+      required:
+      - billerId
+      - endDate
+      - startDate
+    PromotionResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        billerId:
+          type: integer
+          format: int64
+        description:
+          type: string
+        startDate:
+          type: string
+          format: date
+        endDate:
+          type: string
+          format: date
+        active:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+    CreateBillerRequest:
+      type: object
+      properties:
+        code:
+          type: string
+          maxLength: 50
+          minLength: 0
+        name:
+          type: string
+          maxLength: 100
+          minLength: 0
+        category:
+          type: string
+          maxLength: 50
+          minLength: 0
+        integrationType:
+          type: string
+          minLength: 1
+        timeoutSeconds:
+          type: integer
+          format: int32
+          maximum: 120
+          minimum: 1
+        services:
+          type: array
+          items:
+            $ref: "#/components/schemas/CreateServiceRequest"
+        reason:
+          type: string
+      required:
+      - category
+      - code
+      - integrationType
+      - name
+      - timeoutSeconds
+    CreateServiceRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 100
+          minLength: 0
+        minAmount:
+          type: number
+          minimum: 0.01
+        maxAmount:
+          type: number
+          minimum: 0.01
+        inputFields:
+          type: array
+          items:
+            $ref: "#/components/schemas/InputFieldRequest"
+        reason:
+          type: string
+      required:
+      - maxAmount
+      - minAmount
+      - name
+    InputFieldRequest:
+      type: object
+      properties:
+        fieldName:
+          type: string
+          minLength: 1
+        displayName:
+          type: string
+          minLength: 1
+        dataType:
+          type: string
+          minLength: 1
+        required:
+          type: boolean
+        validationRule:
+          type: string
+        displayOrder:
+          type: integer
+          format: int32
+          minimum: 1
+      required:
+      - dataType
+      - displayName
+      - displayOrder
+      - fieldName
+      - required
+    ReviewReconciliationItemRequest:
+      type: object
+      properties:
+        reviewNote:
+          type: string
+          maxLength: 500
+          minLength: 0
+      required:
+      - reviewNote
+    ReconciliationItemResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        reportId:
+          type: integer
+          format: int64
+        paymentId:
+          type: integer
+          format: int64
+        paymentReference:
+          type: string
+        billerReference:
+          type: string
+        internalStatus:
+          type: string
+        billerStatus:
+          type: string
+        internalAmount:
+          type: number
+        billerAmount:
+          type: number
+        discrepancyType:
+          type: string
+        billerRecord:
+          type: object
+          additionalProperties: {}
+        reviewStatus:
+          type: string
+          enum:
+          - OPEN
+          - REVIEWED
+        reviewedBy:
+          type: integer
+          format: int64
+        reviewNote:
+          type: string
+        reviewedAt:
+          type: string
+          format: date-time
+    WalletBalanceDto:
+      type: object
+      properties:
+        walletId:
+          type: integer
+          format: int64
+        userId:
+          type: integer
+          format: int64
+        walletType:
+          type: string
+          enum:
+          - CUSTOMER
+          - AGENT
+          - PLATFORM
+        currency:
+          type: string
+        availableBalance:
+          type: number
+        heldBalance:
+          type: number
+    LedgerEntryResponse:
+      type: object
+      properties:
+        entryId:
+          type: integer
+          format: int64
+        walletId:
+          type: integer
+          format: int64
+        paymentId:
+          type: integer
+          format: int64
+        entryType:
+          type: string
+          enum:
+          - TOP_UP
+          - HOLD
+          - RELEASE
+          - CHARGE
+          - REFUND
+          - FEE_INCOME
+          - COMMISSION
+        balanceType:
+          type: string
+          enum:
+          - AVAILABLE
+          - HELD
+        topupMethod:
+          type: string
+          enum:
+          - CARD
+          - AGENT_CASH
+        amount:
+          type: number
+        reason:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    PagedTransactionHistoryResponse:
+      type: object
+      properties:
+        content:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerEntryResponse"
+        page:
+          type: integer
+          format: int32
+        size:
+          type: integer
+          format: int32
+        totalElements:
+          type: integer
+          format: int64
+        totalPages:
+          type: integer
+          format: int32
+        hasNext:
+          type: boolean
+        hasPrevious:
+          type: boolean
+    PaymentTransitionResponse:
+      type: object
+      properties:
+        transitionId:
+          type: integer
+          format: int64
+        fromState:
+          type: string
+          enum:
+          - INITIATED
+          - FUNDS_HELD
+          - SENT_TO_BILLER
+          - UNKNOWN
+          - COMPLETED
+          - FAILED
+          - REFUNDED
+          - REJECTED
+        toState:
+          type: string
+          enum:
+          - INITIATED
+          - FUNDS_HELD
+          - SENT_TO_BILLER
+          - UNKNOWN
+          - COMPLETED
+          - FAILED
+          - REFUNDED
+          - REJECTED
+        event:
+          type: string
+        reason:
+          type: string
+        billerResponse:
+          type: string
+        transitionedAt:
+          type: string
+          format: date-time
+    SupportPaymentDetailResponse:
+      type: object
+      properties:
+        payment:
+          $ref: "#/components/schemas/PaymentResponse"
+        transitions:
+          type: array
+          items:
+            $ref: "#/components/schemas/PaymentTransitionResponse"
+        ledgerEntries:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerEntryResponse"
+    ReconciliationReportResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        settlementFileId:
+          type: integer
+          format: int64
+        businessDate:
+          type: string
+          format: date
+        matchedCount:
+          type: integer
+          format: int32
+        mismatchCount:
+          type: integer
+          format: int32
+        missingCount:
+          type: integer
+          format: int32
+        createdAt:
+          type: string
+          format: date-time
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReconciliationItemResponse"
+    PagedPaymentResponse:
+      type: object
+      properties:
+        content:
+          type: array
+          items:
+            $ref: "#/components/schemas/PaymentResponse"
+        page:
+          type: integer
+          format: int32
+        size:
+          type: integer
+          format: int32
+        totalElements:
+          type: integer
+          format: int64
+        totalPages:
+          type: integer
+          format: int32
+        hasNext:
+          type: boolean
+        hasPrevious:
+          type: boolean
+    NotificationResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        channel:
+          type: string
+          enum:
+          - SMS
+          - EMAIL
+          - PUSH
+        messageType:
+          type: string
+        message:
+          type: string
+        language:
+          type: string
+          enum:
+          - AR
+          - EN
+        status:
+          type: string
+          enum:
+          - PENDING
+          - DELIVERED
+          - UNDELIVERED
+        retryCount:
+          type: integer
+          format: int32
+        nextRetryAt:
+          type: string
+          format: date-time
+        lastError:
+          type: string
+        deliveredAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+    BillerSummaryResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        code:
+          type: string
+        name:
+          type: string
+        category:
+          type: string
+        integrationType:
+          type: string
+        timeoutSeconds:
+          type: integer
+          format: int32
+        status:
+          type: string
+    CategorizedBillersResponse:
+      type: object
+      properties:
+        totalCount:
+          type: integer
+          format: int32
+        billersByCategory:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: "#/components/schemas/BillerSummaryResponse"
+        billers:
+          type: array
+          items:
+            $ref: "#/components/schemas/BillerSummaryResponse"
+    AccountProfileResponse:
+      type: object
+      properties:
+        userId:
+          type: integer
+          format: int64
+        fullName:
+          type: string
+        phoneNumber:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          enum:
+          - CUSTOMER
+          - AGENT
+          - SUPPORT
+          - ADMIN
+        preferredLanguage:
+          type: string
+          enum:
+          - AR
+          - EN
+        status:
+          type: string
+          enum:
+          - ACTIVE
+          - BLOCKED
+        verificationLevel:
+          type: string
+          enum:
+          - BASIC
+          - VERIFIED
+        dailyLimit:
+          type: number
+        walletId:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+    ApiError:
+      type: object
+      description: Standard PayLink error response returned by GlobalExceptionHandler
+        and SecurityConfig
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          description: UTC timestamp when the error occurred
+        status:
+          type: integer
+          format: int32
+          description: HTTP status code
+        errorCode:
+          type: string
+          description: "Machine-readable PayLink error code (e.g., VALIDATION_ERROR,\
+            \ INSUFFICIENT_FUNDS)"
+        message:
+          type: string
+          description: Human-readable error description
+        details:
+          type: object
+          description: Optional key-value validation or contextual error details
+      required:
+      - details
+      - errorCode
+      - message
+      - status
+      - timestamp
+    CatalogError:
+      type: object
+      description: Biller catalog error response returned by CatalogExceptionHandler
+        for 400/404/409 errors
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          description: UTC timestamp when the error occurred
+        status:
+          type: integer
+          format: int32
+          description: HTTP status code
+        error:
+          type: string
+          description: "Catalog error code (CATALOG_NOT_FOUND, CATALOG_CONFLICT, CATALOG_VALIDATION_ERROR,\
+            \ INVALID_REQUEST)"
+        message:
+          type: string
+          description: Human-readable error description
+        fieldErrors:
+          type: object
+          additionalProperties:
+            type: string
+          description: Optional field-level validation messages (omitted when empty)
+      required:
+      - error
+      - message
+      - status
+      - timestamp
+  responses:
+    UnauthorizedError:
+      description: "Missing, expired, or invalid JWT Bearer token"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    ForbiddenError:
+      description: Authenticated caller lacks required role or resource ownership
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+  securitySchemes:
+    bearerAuth:
+      type: http
+      description: JWT access token obtained from POST /api/v1/auth/login or /register
+      scheme: bearer
+      bearerFormat: JWT

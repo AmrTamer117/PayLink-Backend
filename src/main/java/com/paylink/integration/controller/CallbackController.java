@@ -3,6 +3,7 @@ package com.paylink.integration.controller;
 import com.paylink.integration.dto.CallbackAckResponse;
 import com.paylink.integration.service.BillerGatewayService;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirements;
@@ -39,6 +40,7 @@ public class CallbackController {
     })
     public ResponseEntity<CallbackAckResponse> handleTopUpNetCallback(
             @RequestBody(required = false) byte[] rawBody,
+            @Parameter(description = "Hex-encoded HMAC-SHA256 signature of the raw UTF-8 callback body", required = true)
             @RequestHeader(value = TOPUPNET_SIGNATURE_HEADER, required = false) String signature
     ) {
         CallbackAckResponse response = billerGatewayService.processTopUpNetCallback(rawBody, signature);
