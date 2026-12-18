@@ -4,10 +4,13 @@ import com.paylink.authentication.controller.AuthController;
 import com.paylink.authentication.dto.LoginRequest;
 import com.paylink.authentication.dto.RegisterRequest;
 import com.paylink.authentication.security.CustomUserDetails;
+import com.paylink.common.exception.BusinessConflictException;
 import com.paylink.common.exception.GlobalExceptionHandler;
 import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.PreferredLanguage;
+import com.paylink.wallet.dto.AccountBlockRequest;
+import com.paylink.wallet.dto.AccountBlockStatusResponse;
 import com.paylink.wallet.dto.AccountProfileResponse;
 import com.paylink.wallet.dto.AgentCashTopUpRequest;
 import com.paylink.wallet.dto.CardTopUpRequest;
@@ -56,6 +59,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -118,6 +122,18 @@ class WalletControllerTest {
         assertPreAuthorize(
                 AccountController.class.getMethod("getMyProfile", CustomUserDetails.class),
                 "isAuthenticated()"
+        );
+        assertPreAuthorize(
+                AccountController.class.getMethod(
+                        "blockCustomerAccount", Long.class, CustomUserDetails.class, AccountBlockRequest.class
+                ),
+                "hasAnyRole('SUPPORT', 'ADMIN')"
+        );
+        assertPreAuthorize(
+                AccountController.class.getMethod(
+                        "unblockCustomerAccount", Long.class, CustomUserDetails.class, AccountBlockRequest.class
+                ),
+                "hasAnyRole('SUPPORT', 'ADMIN')"
         );
         assertPreAuthorize(
                 WalletController.class.getMethod("getMyWallet", CustomUserDetails.class),
@@ -466,6 +482,87 @@ class WalletControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errorCode").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.details.amount").exists());
+    }
+
+    @Test
+    void blockCustomerAccount_ValidSupportRequest_Returns200WithBlockedStatus() throws Exception {
+        currentPrincipal = supportPrincipal(SUPPORT_ID);
+        AccountBlockStatusResponse response = new AccountBlockStatusResponse(
+                CUSTOMER_ID,
+                "Omar Khaled",
+                "01012345678",
+                AccountStatus.BLOCKED,
+                true,
+                null,
+                "BLOCKED",
+                "Suspicious burst activity",
+                SUPPORT_ID,
+                Instant.parse("2026-12-18T19:30:00Z")
+        );
+        when(walletService.blockCustomerAccount(CUSTOMER_ID, SUPPORT_ID, "Suspicious burst activity"))
+                .thenReturn(response);
+
+        mockMvc.perform(patch("/api/v1/support/accounts/{customerId}/block", CUSTOMER_ID)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\": \"Suspicious burst activity\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.customerId").value(42))
+                .andExpect(jsonPath("$.status").value("BLOCKED"))
+                .andExpect(jsonPath("$.manuallyBlocked").value(true))
+                .andExpect(jsonPath("$.action").value("BLOCKED"));
+    }
+
+    @Test
+    void blockCustomerAccount_BlankReason_Returns400ValidationError() throws Exception {
+        currentPrincipal = supportPrincipal(SUPPORT_ID);
+
+        mockMvc.perform(patch("/api/v1/support/accounts/{customerId}/block", CUSTOMER_ID)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\": \"   \"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details.reason").exists());
+    }
+
+    @Test
+    void blockCustomerAccount_AlreadyBlocked_Returns409Conflict() throws Exception {
+        currentPrincipal = supportPrincipal(SUPPORT_ID);
+        when(walletService.blockCustomerAccount(CUSTOMER_ID, SUPPORT_ID, "Repeated attempt"))
+                .thenThrow(new BusinessConflictException("ACCOUNT_ALREADY_BLOCKED", "Account is already blocked"));
+
+        mockMvc.perform(patch("/api/v1/support/accounts/{customerId}/block", CUSTOMER_ID)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\": \"Repeated attempt\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("ACCOUNT_ALREADY_BLOCKED"));
+    }
+
+    @Test
+    void unblockCustomerAccount_ValidSupportRequest_Returns200WithActiveStatus() throws Exception {
+        currentPrincipal = supportPrincipal(SUPPORT_ID);
+        AccountBlockStatusResponse response = new AccountBlockStatusResponse(
+                CUSTOMER_ID,
+                "Omar Khaled",
+                "01012345678",
+                AccountStatus.ACTIVE,
+                false,
+                null,
+                "UNBLOCKED",
+                "Verified with customer",
+                SUPPORT_ID,
+                Instant.parse("2026-12-18T19:35:00Z")
+        );
+        when(walletService.unblockCustomerAccount(CUSTOMER_ID, SUPPORT_ID, "Verified with customer"))
+                .thenReturn(response);
+
+        mockMvc.perform(patch("/api/v1/support/accounts/{customerId}/unblock", CUSTOMER_ID)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\": \"Verified with customer\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.customerId").value(42))
+                .andExpect(jsonPath("$.status").value("ACTIVE"))
+                .andExpect(jsonPath("$.manuallyBlocked").value(false))
+                .andExpect(jsonPath("$.action").value("UNBLOCKED"));
     }
 
     private void assertPreAuthorize(Method method, String expectedExpression) {

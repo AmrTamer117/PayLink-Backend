@@ -24,7 +24,8 @@ tags:
 - name: Authentication
   description: Customer registration and JWT authentication endpoints
 - name: Accounts
-  description: Authenticated user account profile and tier limits
+  description: "Authenticated user account profile, tier limits, and Support block/unblock\
+    \ controls"
 - name: Wallets
   description: "Wallet balances, immutable ledger history, card top-up, and agent\
     \ cash deposits"
@@ -602,6 +603,112 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CatalogError"
+      security:
+      - bearerAuth: []
+  /api/v1/support/accounts/{customerId}/unblock:
+    patch:
+      tags:
+      - Accounts
+      summary: Unblock a customer account (Support/Admin)
+      description: Restores an active customer account by clearing both manual blocks
+        and any active temporary velocity lock with mandatory audit logging (FR-21).
+      operationId: unblockCustomerAccount
+      parameters:
+      - name: customerId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AccountBlockRequest"
+        required: true
+      responses:
+        "200":
+          description: Customer account unblocked and audited
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountBlockStatusResponse"
+        "400":
+          description: Missing or invalid audit reason
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Customer account not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: Customer account is not currently blocked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+      security:
+      - bearerAuth: []
+  /api/v1/support/accounts/{customerId}/block:
+    patch:
+      tags:
+      - Accounts
+      summary: Manually block a customer account (Support/Admin)
+      description: Suspends a customer account (persistent until unblocked) with mandatory
+        audit logging. Blocked customers keep read-only access to wallet balance and
+        history while outgoing payments and top-ups are blocked; in-flight holds remain
+        untouched (FR-21).
+      operationId: blockCustomerAccount
+      parameters:
+      - name: customerId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AccountBlockRequest"
+        required: true
+      responses:
+        "200":
+          description: Customer account blocked and audited
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountBlockStatusResponse"
+        "400":
+          description: Missing or invalid audit reason
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          description: Customer account not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: Customer account is already blocked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
       security:
       - bearerAuth: []
   /api/v1/reconciliation/items/{itemId}/review:
@@ -1659,6 +1766,45 @@ components:
       - displayOrder
       - fieldName
       - required
+    AccountBlockRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          minLength: 0
+      required:
+      - reason
+    AccountBlockStatusResponse:
+      type: object
+      properties:
+        customerId:
+          type: integer
+          format: int64
+        fullName:
+          type: string
+        phoneNumber:
+          type: string
+        status:
+          type: string
+          enum:
+          - ACTIVE
+          - BLOCKED
+        manuallyBlocked:
+          type: boolean
+        blockedUntil:
+          type: string
+          format: date-time
+        action:
+          type: string
+        reason:
+          type: string
+        performedByUserId:
+          type: integer
+          format: int64
+        updatedAt:
+          type: string
+          format: date-time
     ReviewReconciliationItemRequest:
       type: object
       properties:

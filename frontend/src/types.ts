@@ -51,6 +51,19 @@ export interface AccountProfileResponse {
   createdAt: string;
 }
 
+export interface AccountBlockStatusResponse {
+  customerId: number;
+  fullName: string;
+  phoneNumber: string;
+  status: AccountStatus;
+  manuallyBlocked: boolean;
+  blockedUntil: string | null;
+  action: 'BLOCKED' | 'UNBLOCKED' | string;
+  reason: string;
+  performedByUserId: number;
+  updatedAt: string;
+}
+
 export interface WalletBalanceDto {
   walletId: number;
   userId: number | null;

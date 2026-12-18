@@ -3,6 +3,7 @@
  * in docs/openapi.yaml (live JSON: /v3/api-docs, live YAML: /v3/api-docs.yaml).
  */
 import type {
+  AccountBlockStatusResponse,
   AccountProfileResponse,
   AuthResponse,
   BillInquiryResponse,
@@ -111,6 +112,20 @@ export const api = {
   // Account
   getMe: async (token: string) =>
     (await request<AccountProfileResponse>('/api/v1/accounts/me', { token })).data,
+
+  blockCustomerAccount: async (token: string, customerId: number, reason: string) =>
+    (await request<AccountBlockStatusResponse>(`/api/v1/support/accounts/${customerId}/block`, {
+      method: 'PATCH',
+      token,
+      body: { reason },
+    })).data,
+
+  unblockCustomerAccount: async (token: string, customerId: number, reason: string) =>
+    (await request<AccountBlockStatusResponse>(`/api/v1/support/accounts/${customerId}/unblock`, {
+      method: 'PATCH',
+      token,
+      body: { reason },
+    })).data,
 
   // Wallets
   getMyWallet: async (token: string) =>

@@ -26,7 +26,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @ActiveProfiles("test")
 class OpenApiContractTest {
 
-    private static final int EXPECTED_OPERATION_COUNT = 28;
+    private static final int EXPECTED_OPERATION_COUNT = 30;
     private static final Set<String> EXPECTED_TAGS = Set.of(
             "Authentication",
             "Accounts",

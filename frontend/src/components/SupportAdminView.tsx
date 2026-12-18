@@ -3,13 +3,17 @@ import {
   Building2,
   CheckCircle2,
   FileSpreadsheet,
+  Lock,
   Percent,
   RefreshCw,
   Search,
+  ShieldAlert,
+  Unlock,
   Wallet,
 } from 'lucide-react';
 import { api, formatEgp, formatError } from '../api';
 import type {
+  AccountBlockStatusResponse,
   BillerDetailResponse,
   BillerSummaryResponse,
   PromotionResponse,
@@ -25,7 +29,7 @@ interface Props {
   role: Role;
 }
 
-type SubTab = 'support' | 'reconciliation' | 'catalog' | 'promotions';
+type SubTab = 'support' | 'accounts' | 'reconciliation' | 'catalog' | 'promotions';
 
 export function SupportAdminView({ token, role }: Props) {
   const isAdmin = role === 'ADMIN';
@@ -39,6 +43,12 @@ export function SupportAdminView({ token, role }: Props) {
   const [payDetail, setPayDetail] = useState<SupportPaymentDetailResponse | null>(null);
   const [lookupCustomerId, setLookupCustomerId] = useState('');
   const [walletLookup, setWalletLookup] = useState<WalletBalanceDto | null>(null);
+
+  // Support: Customer Account Block Controls (FR-21)
+  const [blockOperation, setBlockOperation] = useState<'block' | 'unblock'>('block');
+  const [blockCustomerId, setBlockCustomerId] = useState('');
+  const [blockReason, setBlockReason] = useState('');
+  const [blockResult, setBlockResult] = useState<AccountBlockStatusResponse | null>(null);
 
   // Reconciliation
   const [billers, setBillers] = useState<BillerSummaryResponse[]>([]);
@@ -143,6 +153,39 @@ export function SupportAdminView({ token, role }: Props) {
       setWalletLookup(await api.getCustomerWallet(token, Number(lookupCustomerId)));
     } catch (err) {
       setWalletLookup(null);
+      setError(formatError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAccountBlockAction(e: FormEvent) {
+    e.preventDefault();
+    const targetId = Number(blockCustomerId);
+    const trimmedReason = blockReason.trim();
+    if (!Number.isInteger(targetId) || targetId < 1) {
+      setError('Enter a valid numeric Customer User ID.');
+      return;
+    }
+    if (!trimmedReason) {
+      setError('Enter a mandatory audit reason before applying this action.');
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const result = blockOperation === 'block'
+        ? await api.blockCustomerAccount(token, targetId, trimmedReason)
+        : await api.unblockCustomerAccount(token, targetId, trimmedReason);
+      setBlockResult(result);
+      setNotice(
+        blockOperation === 'block'
+          ? `Customer #${result.customerId} (${result.fullName}) is now BLOCKED with full audit logging.`
+          : `Customer #${result.customerId} (${result.fullName}) is now ACTIVE (manual and velocity blocks cleared).`,
+      );
+      setBlockReason('');
+    } catch (err) {
       setError(formatError(err));
     } finally {
       setBusy(false);
@@ -358,6 +401,9 @@ export function SupportAdminView({ token, role }: Props) {
         <button className={`tab ${subTab === 'support' ? 'active' : ''}`} onClick={() => setSubTab('support')}>
           <Search size={15} /> Payment &amp; Wallet Lookup
         </button>
+        <button className={`tab ${subTab === 'accounts' ? 'active' : ''}`} onClick={() => setSubTab('accounts')}>
+          <ShieldAlert size={15} /> Account Controls
+        </button>
         <button
           className={`tab ${subTab === 'reconciliation' ? 'active' : ''}`}
           onClick={() => { setSubTab('reconciliation'); void loadReports(); }}
@@ -472,6 +518,180 @@ export function SupportAdminView({ token, role }: Props) {
               </div>
             </div>
           )}
+        </>
+      )}
+
+      {subTab === 'accounts' && (
+        <>
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+              <div>
+                <span className="badge plum" style={{ marginBottom: 6 }}>
+                  FR-21 · MANUAL BLOCK &amp; UNBLOCK · AUDITED
+                </span>
+                <h2 style={{ margin: '4px 0 6px', color: 'var(--navy)', fontSize: '1.35rem' }}>
+                  Customer Account Block Controls
+                </h2>
+                <div className="muted">
+                  Manually suspend suspicious accounts (persistent until unblocked) or clear both manual
+                  and 10-minute velocity blocks with full audit logging.
+                </div>
+              </div>
+              <span className="badge navy">
+                PATCH /support/accounts/{'{customerId}'}/{blockOperation}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid-2">
+            <div className="card">
+              <div className="card-title">
+                <span>Account Status Action</span>
+                <span className={`badge ${blockOperation === 'block' ? 'err' : 'ok'}`}>
+                  {blockOperation === 'block' ? 'BLOCK' : 'UNBLOCK'}
+                </span>
+              </div>
+
+              <form onSubmit={handleAccountBlockAction}>
+                <div className="field">
+                  <label>Operation</label>
+                  <div className="row" style={{ gap: 8 }}>
+                    <button
+                      type="button"
+                      className={`btn ${blockOperation === 'block' ? 'btn-accent' : 'btn-outline'}`}
+                      style={{ flex: 1 }}
+                      onClick={() => setBlockOperation('block')}
+                    >
+                      <Lock size={14} /> Manual Block Account
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${blockOperation === 'unblock' ? 'btn-primary' : 'btn-outline'}`}
+                      style={{ flex: 1 }}
+                      onClick={() => setBlockOperation('unblock')}
+                    >
+                      <Unlock size={14} /> Unblock Account
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label>Target Customer User ID</label>
+                  <input
+                    type="number"
+                    min={1}
+                    className="mono"
+                    value={blockCustomerId}
+                    onChange={(e) => setBlockCustomerId(e.target.value)}
+                    placeholder="Customer User ID (e.g. 4)"
+                    required
+                  />
+                </div>
+
+                <div className="field">
+                  <label>Mandatory Audit Reason</label>
+                  <textarea
+                    rows={3}
+                    maxLength={500}
+                    value={blockReason}
+                    onChange={(e) => setBlockReason(e.target.value)}
+                    placeholder={
+                      blockOperation === 'block'
+                        ? 'e.g., Suspicious burst activity escalated by fraud monitoring...'
+                        : 'e.g., Customer identity verified and dispute resolved by support...'
+                    }
+                    required
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className={`btn ${blockOperation === 'block' ? 'btn-accent' : 'btn-primary'}`}
+                  style={{ width: '100%', padding: '11px 15px' }}
+                  disabled={busy}
+                >
+                  {blockOperation === 'block' ? (
+                    <><Lock size={15} /> {busy ? 'Applying...' : 'Apply Manual Block'}</>
+                  ) : (
+                    <><Unlock size={15} /> {busy ? 'Applying...' : 'Unblock Customer Account'}</>
+                  )}
+                </button>
+              </form>
+            </div>
+
+            <div className="card">
+              <div className="card-title">
+                <span>API Response &amp; Policy</span>
+                <span className="badge navy">SUPPORT / ADMIN</span>
+              </div>
+
+              <div className="alert info" style={{ marginBottom: 14 }}>
+                <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                  Blocked customers keep read-only access to their wallet balance and history,
+                  while all outgoing payments and top-ups are blocked.
+                </div>
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.84rem' }}>
+                  <li>In-flight holds remain untouched until biller callbacks or reconciliation complete.</li>
+                  <li>Unblocking clears both manual blocks and active 10-minute velocity locks.</li>
+                  <li>Every block and unblock writes an immutable entry to <code>audit_log</code>.</li>
+                </ul>
+              </div>
+
+              {blockResult ? (
+                <div
+                  style={{
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    padding: 14,
+                    background: 'var(--surface-muted)',
+                  }}
+                >
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
+                    <strong>
+                      Customer #{blockResult.customerId} — {blockResult.fullName}
+                    </strong>
+                    <span className={`badge ${blockResult.status === 'ACTIVE' ? 'ok' : 'err'}`}>
+                      {blockResult.status}
+                    </span>
+                  </div>
+                  <div className="grid-2" style={{ gap: 10, fontSize: '0.84rem' }}>
+                    <div>
+                      <div className="muted">Phone</div>
+                      <strong className="mono">{blockResult.phoneNumber}</strong>
+                    </div>
+                    <div>
+                      <div className="muted">Action Applied</div>
+                      <strong className="mono">{blockResult.action}</strong>
+                    </div>
+                    <div>
+                      <div className="muted">Manually Blocked</div>
+                      <strong className="mono">{String(blockResult.manuallyBlocked)}</strong>
+                    </div>
+                    <div>
+                      <div className="muted">Blocked Until (Velocity)</div>
+                      <strong className="mono">{blockResult.blockedUntil ?? 'None'}</strong>
+                    </div>
+                    <div>
+                      <div className="muted">Performed By</div>
+                      <strong className="mono">User #{blockResult.performedByUserId}</strong>
+                    </div>
+                    <div>
+                      <div className="muted">Updated At</div>
+                      <strong>{new Date(blockResult.updatedAt).toLocaleString()}</strong>
+                    </div>
+                  </div>
+                  <div style={{ marginTop: 10, fontSize: '0.84rem' }}>
+                    <div className="muted">Audit Reason</div>
+                    <div>{blockResult.reason}</div>
+                  </div>
+                </div>
+              ) : (
+                <div className="muted" style={{ padding: '12px 4px' }}>
+                  Submit a block or unblock action to inspect the live audited API response here.
+                </div>
+              )}
+            </div>
+          </div>
         </>
       )}
 

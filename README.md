@@ -67,7 +67,7 @@ Created by Flyway [`V3__seed_data.sql`](src/main/resources/db/migration/V3__seed
 | Role | Phone number (login) | Email | Password | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `ADMIN` | `01000000001` | `admin@paylink.eg` | `Admin@PayLink2026!` | Catalog CRUD, promotions, reconciliation, support queries |
-| `SUPPORT` | `01000000002` | `support@paylink.eg` | `Support@PayLink2026!` | Payment lookup, customer balance inspection, reconciliation review |
+| `SUPPORT` | `01000000002` | `support@paylink.eg` | `Support@PayLink2026!` | Payment lookup, customer balance inspection, account block/unblock (FR-21), reconciliation review |
 | `AGENT` | `01000000003` | `agent@paylink.eg` | `Agent@PayLink2026!` | Cash top-up deposits into customer wallets (shop `PayLink Downtown Kiosk`, terminal `TERM-EGY-0001`) |
 | `CUSTOMER` | register via `POST /api/v1/auth/register` | n/a | user-chosen | Starts `BASIC` (5,000 EGP/day) with a 0.00 EGP wallet |
 
@@ -87,10 +87,10 @@ PayLink is a **layered modular monolith** (9 packages under `com.paylink.*`: `au
 
 | Metric | Value |
 | :--- | :--- |
-| REST endpoints | **28** in validated OpenAPI 3.1 ([`docs/openapi.yaml`](docs/openapi.yaml), 0 Redocly errors) |
+| REST endpoints | **30** in validated OpenAPI 3.1 ([`docs/openapi.yaml`](docs/openapi.yaml)) |
 | Database | **20 tables** (Flyway `V1`-`V4`), **0 floating-point columns**, immutability triggers `LEDGER_IMMUTABLE` (`ledger_entry`) and `AUDIT_LOG_IMMUTABLE` (`audit_log`) |
-| Automated tests | **424 passing** (0 failures, 0 errors, 0 skipped), all **8/8 Hard Cases** verified |
-| Coverage (JaCoCo) | **95.54%** domain packages (2,526 / 2,644 lines), **94.82%** overall (3,001 / 3,165 lines); gate >= 70% |
+| Automated tests | **435 passing** (0 failures, 0 errors, 0 skipped), all **8/8 Hard Cases** verified |
+| Coverage (JaCoCo) | **95.72%** domain packages (2,549 / 2,663 lines), **95.12%** overall (3,062 / 3,219 lines); gate >= 70% |
 | NFR-03 load test | 6,000 / 6,000 actual payments (99.87 payments/s, 12,000 HTTP reqs at 199.75 req/s), 0.00% errors, 0 dropped, HTTP p95 = 285.27 ms, p99 = 478.55 ms, 0.00 EGP ledger drift |
 
 ### Six design patterns

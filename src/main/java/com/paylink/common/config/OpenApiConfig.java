@@ -151,7 +151,7 @@ public class OpenApiConfig {
         canonicalTags.put("Authentication", new Tag().name("Authentication")
                 .description("Customer registration and JWT authentication endpoints"));
         canonicalTags.put("Accounts", new Tag().name("Accounts")
-                .description("Authenticated user account profile and tier limits"));
+                .description("Authenticated user account profile, tier limits, and Support block/unblock controls"));
         canonicalTags.put("Wallets", new Tag().name("Wallets")
                 .description("Wallet balances, immutable ledger history, card top-up, and agent cash deposits"));
         canonicalTags.put("Biller Catalog", new Tag().name("Biller Catalog")

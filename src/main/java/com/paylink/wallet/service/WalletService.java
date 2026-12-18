@@ -1,11 +1,13 @@
 package com.paylink.wallet.service;
 
+import com.paylink.common.exception.BusinessConflictException;
 import com.paylink.common.exception.InsufficientFundsException;
 import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.PreferredLanguage;
 import com.paylink.common.service.AuditService;
 import com.paylink.common.service.ConfigurationService;
+import com.paylink.wallet.dto.AccountBlockStatusResponse;
 import com.paylink.wallet.dto.AccountProfileResponse;
 import com.paylink.wallet.dto.AgentCashTopUpRequest;
 import com.paylink.wallet.dto.CardTopUpRequest;
@@ -16,6 +18,7 @@ import com.paylink.wallet.dto.TopUpResponse;
 import com.paylink.wallet.dto.WalletBalanceDto;
 import com.paylink.wallet.exception.CardAuthorizationException;
 import com.paylink.wallet.model.Account;
+import com.paylink.wallet.model.AccountStatus;
 import com.paylink.wallet.model.BalanceBucket;
 import com.paylink.wallet.model.Customer;
 import com.paylink.wallet.model.LedgerEntry;
@@ -51,6 +54,7 @@ public class WalletService {
     private static final int MAX_HISTORY_PAGE_SIZE = 100;
     private static final Instant MAX_HISTORY_INSTANT = Instant.parse("9999-12-31T23:59:59Z");
     private static final String AUDIT_ENTITY_WALLET = "WALLET";
+    private static final String AUDIT_ENTITY_ACCOUNT = "ACCOUNT";
 
     private final AccountRepository accountRepository;
     private final WalletRepository walletRepository;
@@ -438,6 +442,11 @@ public class WalletService {
         if (request == null) {
             throw new InvalidRequestException("Top-up request is required");
         }
+        accountRepository.findById(userId).ifPresent(account -> {
+            if (account.isEffectivelyBlocked(Instant.now())) {
+                throw new AccessDeniedException("Account is currently blocked from topping up");
+            }
+        });
         BigDecimal amount = validateTopUpAmount(request.amount());
         String sanitizedCard = validateAndAuthorizeCard(request);
 
@@ -477,6 +486,9 @@ public class WalletService {
         if (!(targetAccount instanceof Customer)) {
             throw new ResourceNotFoundException("Customer not found: " + customerId);
         }
+        if (targetAccount.isEffectivelyBlocked(Instant.now())) {
+            throw new AccessDeniedException("Customer account is currently blocked from top-ups");
+        }
 
         Wallet wallet = lockWalletByUserId(customerId, "Wallet not found for customer: " + customerId);
         String reason = (request.reason() != null && !request.reason().isBlank())
@@ -491,6 +503,129 @@ public class WalletService {
                 "WALLET_TOP_UP_AGENT_CASH",
                 reason,
                 customerId
+        );
+    }
+
+    /**
+     * Manually blocks a customer account until explicitly unblocked by Support/Admin (FR-21).
+     * Preserves wallet balances and in-flight payments untouched and records an immutable audit entry.
+     *
+     * @param customerId  target customer identifier
+     * @param actorUserId Support or Admin user identifier performing the block
+     * @param reason      mandatory audit reason
+     * @return updated {@link AccountBlockStatusResponse}
+     */
+    @Transactional
+    public AccountBlockStatusResponse blockCustomerAccount(Long customerId, Long actorUserId, String reason) {
+        String normalizedReason = validateAuditReason(reason);
+        Customer customer = loadCustomerAccount(customerId);
+        if (customer.isManuallyBlocked() || customer.getStatus() == AccountStatus.BLOCKED) {
+            throw new BusinessConflictException("ACCOUNT_ALREADY_BLOCKED", "Account is already blocked");
+        }
+
+        Map<String, Object> oldValue = buildAccountBlockSnapshot(customer);
+        customer.setStatus(AccountStatus.BLOCKED);
+        customer.setManuallyBlocked(true);
+        accountRepository.save(customer);
+
+        Map<String, Object> newValue = buildAccountBlockSnapshot(customer);
+        auditService.record(
+                actorUserId,
+                "ACCOUNT_BLOCKED",
+                AUDIT_ENTITY_ACCOUNT,
+                customer.getId(),
+                oldValue,
+                newValue,
+                normalizedReason
+        );
+
+        return toAccountBlockResponse(customer, "BLOCKED", normalizedReason, actorUserId, Instant.now());
+    }
+
+    /**
+     * Unblocks a customer account, clearing both manual blocks and any active velocity lock (FR-21),
+     * and records an immutable audit entry.
+     *
+     * @param customerId  target customer identifier
+     * @param actorUserId Support or Admin user identifier performing the unblock
+     * @param reason      mandatory audit reason
+     * @return updated {@link AccountBlockStatusResponse}
+     */
+    @Transactional
+    public AccountBlockStatusResponse unblockCustomerAccount(Long customerId, Long actorUserId, String reason) {
+        String normalizedReason = validateAuditReason(reason);
+        Customer customer = loadCustomerAccount(customerId);
+        Instant now = Instant.now();
+        if (!customer.isEffectivelyBlocked(now)) {
+            throw new BusinessConflictException("ACCOUNT_NOT_BLOCKED", "Account is not currently blocked");
+        }
+
+        Map<String, Object> oldValue = buildAccountBlockSnapshot(customer);
+        customer.setStatus(AccountStatus.ACTIVE);
+        customer.setManuallyBlocked(false);
+        customer.setBlockedUntil(null);
+        accountRepository.save(customer);
+
+        Map<String, Object> newValue = buildAccountBlockSnapshot(customer);
+        auditService.record(
+                actorUserId,
+                "ACCOUNT_UNBLOCKED",
+                AUDIT_ENTITY_ACCOUNT,
+                customer.getId(),
+                oldValue,
+                newValue,
+                normalizedReason
+        );
+
+        return toAccountBlockResponse(customer, "UNBLOCKED", normalizedReason, actorUserId, now);
+    }
+
+    private Customer loadCustomerAccount(Long customerId) {
+        Account account = accountRepository.findById(customerId)
+                .orElseThrow(() -> new ResourceNotFoundException("Customer not found: " + customerId));
+        if (!(account instanceof Customer customer)) {
+            throw new ResourceNotFoundException("Customer not found: " + customerId);
+        }
+        return customer;
+    }
+
+    private String validateAuditReason(String reason) {
+        if (reason == null || reason.isBlank()) {
+            throw new InvalidRequestException("Audit reason is required");
+        }
+        String trimmed = reason.trim();
+        if (trimmed.length() > 500) {
+            throw new InvalidRequestException("Audit reason must not exceed 500 characters");
+        }
+        return trimmed;
+    }
+
+    private Map<String, Object> buildAccountBlockSnapshot(Customer customer) {
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+        snapshot.put("status", customer.getStatus().name());
+        snapshot.put("manuallyBlocked", customer.isManuallyBlocked());
+        snapshot.put("blockedUntil", customer.getBlockedUntil() != null ? customer.getBlockedUntil().toString() : null);
+        return snapshot;
+    }
+
+    private AccountBlockStatusResponse toAccountBlockResponse(
+            Customer customer,
+            String action,
+            String reason,
+            Long actorUserId,
+            Instant updatedAt
+    ) {
+        return new AccountBlockStatusResponse(
+                customer.getId(),
+                customer.getFullName(),
+                customer.getPhoneNumber(),
+                customer.getStatus(),
+                customer.isManuallyBlocked(),
+                customer.getBlockedUntil(),
+                action,
+                reason,
+                actorUserId,
+                updatedAt
         );
     }
 

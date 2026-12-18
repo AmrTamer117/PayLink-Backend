@@ -1,10 +1,12 @@
 package com.paylink.wallet.service;
 
+import com.paylink.common.exception.BusinessConflictException;
 import com.paylink.common.exception.InvalidRequestException;
 import com.paylink.common.exception.ResourceNotFoundException;
 import com.paylink.common.model.PreferredLanguage;
 import com.paylink.common.service.AuditService;
 import com.paylink.common.service.ConfigurationService;
+import com.paylink.wallet.dto.AccountBlockStatusResponse;
 import com.paylink.wallet.dto.AccountProfileResponse;
 import com.paylink.wallet.dto.AgentCashTopUpRequest;
 import com.paylink.wallet.dto.CardTopUpRequest;
@@ -644,6 +646,136 @@ class WalletEndpointsServiceTest {
         ArgumentCaptor<LedgerEntry> entryCaptor = ArgumentCaptor.forClass(LedgerEntry.class);
         verify(ledgerEntryRepository).save(entryCaptor.capture());
         assertThat(entryCaptor.getValue().getReason()).contains("Agent cash deposit");
+    }
+
+    @Test
+    void topUpByCard_BlockedCustomer_ThrowsAccessDeniedAndWritesNothing() {
+        Customer blocked = buildCustomer(CUSTOMER_ID, VerificationLevel.BASIC);
+        blocked.setStatus(AccountStatus.BLOCKED);
+        blocked.setManuallyBlocked(true);
+        when(accountRepository.findById(CUSTOMER_ID)).thenReturn(Optional.of(blocked));
+
+        CardTopUpRequest request = new CardTopUpRequest(new BigDecimal("100.00"), "4111111111114242", false);
+        assertThatThrownBy(() -> walletService.topUpByCard(CUSTOMER_ID, request))
+                .isInstanceOf(AccessDeniedException.class)
+                .hasMessageContaining("blocked");
+
+        verify(ledgerEntryRepository, never()).save(any(LedgerEntry.class));
+    }
+
+    @Test
+    void topUpByAgentCash_BlockedCustomer_ThrowsAccessDeniedAndWritesNothing() {
+        Customer blocked = buildCustomer(CUSTOMER_ID, VerificationLevel.BASIC);
+        blocked.setStatus(AccountStatus.BLOCKED);
+        blocked.setManuallyBlocked(true);
+        stubTopUpBounds();
+        when(accountRepository.findById(CUSTOMER_ID)).thenReturn(Optional.of(blocked));
+
+        assertThatThrownBy(() -> walletService.topUpByAgentCash(
+                AGENT_ID, CUSTOMER_ID, new AgentCashTopUpRequest(new BigDecimal("100.00"), "Cash deposit")
+        ))
+                .isInstanceOf(AccessDeniedException.class)
+                .hasMessageContaining("blocked");
+
+        verify(ledgerEntryRepository, never()).save(any(LedgerEntry.class));
+    }
+
+    @Test
+    void blockCustomerAccount_ActiveCustomer_BlocksWithAuditLogWithoutTouchingWallet() {
+        Customer customer = buildCustomer(CUSTOMER_ID, VerificationLevel.BASIC);
+        when(accountRepository.findById(CUSTOMER_ID)).thenReturn(Optional.of(customer));
+        when(accountRepository.save(any(Customer.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        AccountBlockStatusResponse response = walletService.blockCustomerAccount(
+                CUSTOMER_ID, SUPPORT_ID, "Suspicious burst activity"
+        );
+
+        assertThat(response.customerId()).isEqualTo(CUSTOMER_ID);
+        assertThat(response.status()).isEqualTo(AccountStatus.BLOCKED);
+        assertThat(response.manuallyBlocked()).isTrue();
+        assertThat(response.action()).isEqualTo("BLOCKED");
+        assertThat(response.reason()).isEqualTo("Suspicious burst activity");
+        assertThat(response.performedByUserId()).isEqualTo(SUPPORT_ID);
+        assertThat(customer.getStatus()).isEqualTo(AccountStatus.BLOCKED);
+        assertThat(customer.isManuallyBlocked()).isTrue();
+
+        verify(auditService).record(
+                eq(SUPPORT_ID), eq("ACCOUNT_BLOCKED"), eq("ACCOUNT"), eq(CUSTOMER_ID),
+                any(), any(), eq("Suspicious burst activity")
+        );
+        verify(ledgerEntryRepository, never()).save(any(LedgerEntry.class));
+    }
+
+    @Test
+    void blockCustomerAccount_AlreadyBlocked_ThrowsBusinessConflict() {
+        Customer customer = buildCustomer(CUSTOMER_ID, VerificationLevel.BASIC);
+        customer.setStatus(AccountStatus.BLOCKED);
+        customer.setManuallyBlocked(true);
+        when(accountRepository.findById(CUSTOMER_ID)).thenReturn(Optional.of(customer));
+
+        assertThatThrownBy(() -> walletService.blockCustomerAccount(CUSTOMER_ID, SUPPORT_ID, "Duplicate block"))
+                .isInstanceOf(BusinessConflictException.class)
+                .hasMessageContaining("already blocked");
+
+        verify(auditService, never()).record(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void blockCustomerAccount_BlankReasonOrNonCustomer_RejectsCleanly() {
+        assertThatThrownBy(() -> walletService.blockCustomerAccount(CUSTOMER_ID, SUPPORT_ID, "   "))
+                .isInstanceOf(InvalidRequestException.class);
+
+        SupportAccount support = SupportAccount.builder()
+                .id(SUPPORT_ID)
+                .role(Role.SUPPORT)
+                .fullName("Support")
+                .phoneNumber("01112345678")
+                .email("support@paylink.eg")
+                .passwordHash("hashed")
+                .build();
+        when(accountRepository.findById(SUPPORT_ID)).thenReturn(Optional.of(support));
+
+        assertThatThrownBy(() -> walletService.blockCustomerAccount(SUPPORT_ID, SUPPORT_ID, "Cannot block staff"))
+                .isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    @Test
+    void unblockCustomerAccount_ClearsBothManualAndVelocityBlocksWithAuditLog() {
+        Customer customer = buildCustomer(CUSTOMER_ID, VerificationLevel.BASIC);
+        customer.setStatus(AccountStatus.BLOCKED);
+        customer.setManuallyBlocked(true);
+        customer.setBlockedUntil(Instant.now().plusSeconds(600));
+        when(accountRepository.findById(CUSTOMER_ID)).thenReturn(Optional.of(customer));
+        when(accountRepository.save(any(Customer.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        AccountBlockStatusResponse response = walletService.unblockCustomerAccount(
+                CUSTOMER_ID, SUPPORT_ID, "Identity verified by customer support"
+        );
+
+        assertThat(response.status()).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(response.manuallyBlocked()).isFalse();
+        assertThat(response.blockedUntil()).isNull();
+        assertThat(response.action()).isEqualTo("UNBLOCKED");
+        assertThat(customer.getStatus()).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(customer.isManuallyBlocked()).isFalse();
+        assertThat(customer.getBlockedUntil()).isNull();
+
+        verify(auditService).record(
+                eq(SUPPORT_ID), eq("ACCOUNT_UNBLOCKED"), eq("ACCOUNT"), eq(CUSTOMER_ID),
+                any(), any(), eq("Identity verified by customer support")
+        );
+    }
+
+    @Test
+    void unblockCustomerAccount_ActiveUnblockedAccount_ThrowsBusinessConflict() {
+        Customer customer = buildCustomer(CUSTOMER_ID, VerificationLevel.BASIC);
+        when(accountRepository.findById(CUSTOMER_ID)).thenReturn(Optional.of(customer));
+
+        assertThatThrownBy(() -> walletService.unblockCustomerAccount(CUSTOMER_ID, SUPPORT_ID, "Not blocked"))
+                .isInstanceOf(BusinessConflictException.class)
+                .hasMessageContaining("not currently blocked");
+
+        verify(auditService, never()).record(any(), any(), any(), any(), any(), any(), any());
     }
 
     private void stubTopUpBounds() {
