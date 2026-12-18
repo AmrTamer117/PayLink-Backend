@@ -1,87 +1,117 @@
 classDiagram
 direction LR
 
-namespace Common {
+namespace Common_Module {
     class Money {
         <<valueobject>>
-        +Decimal amount
+        +BigDecimal amount
         +String currency
+        +add(Money) Money
+        +subtract(Money) Money
     }
-    class LimitConfig {
-        +String key
-        +Decimal value
-        +DateTime updatedAt
+    class Configuration {
+        <<entity>>
+        +Long id
+        +String configKey
+        +String value
+        +String valueType
+        +Instant updatedAt
     }
-    class DomainEvent {
-        <<abstract>>
-        +String eventId
-        +DateTime occurredAt
+    class ConfigurationService {
+        <<service>>
+        +getDecimal(key) BigDecimal
+        +getInt(key) int
+        +getString(key) String
+        +getIntList(key) List
     }
-    class PaymentCompleted {
-        <<event>>
-        +String paymentRef
-        +String customerId
-        +String phone
-    }
-    class PaymentFailed {
-        <<event>>
-        +String paymentRef
-        +String customerId
-        +String phone
-        +String reason
-    }
-    class PaymentUnknown {
-        <<event>>
-        +String paymentRef
-        +String customerId
-        +String phone
-    }
-    class AccountUpgraded {
-        <<event>>
-        +String customerId
-        +String phone
-    }
-    class RefundRejected {
-        <<event>>
-        +String refundId
-        +String paymentRef
-        +String customerId
-        +String reason
-    }
-    class BillerResultReceived {
-        <<event>>
-        +String paymentRef
-        +BillerResult result
-        +String errorCode
-    }
-    class EventPublisher {
-        <<interface>>
-        +publish(event)
+    class ConfigurationRepository {
+        <<repository>>
     }
     class AuditService {
         <<service>>
-        +record(actor, action, entity, reason)
+        +record(userId, action, entityType, entityId, oldVal, newVal, reason) AuditLog
     }
-    class AuditServiceImpl
-    class AuditRepository {
+    class AuditLogRepository {
         <<repository>>
     }
     class AuditLog {
         <<appendonly>>
-        +String logId
-        +String actor
+        +Long id
+        +Long userId
         +String action
         +String entityType
-        +String entityId
+        +Long entityId
         +String reason
-        +DateTime createdAt
+        +String correlationId
+        +Instant createdAt
+    }
+    class DomainEventPublisher {
+        <<interface>>
+        +publish(PaymentCompletedEvent)
+        +publish(PaymentFailedEvent)
+        +publish(PaymentUnknownEvent)
+        +publish(BillerResultReceived)
+    }
+    class SpringEventPublisher {
+        <<observer>>
+    }
+    class KafkaEventPublisher {
+        <<primary>>
+    }
+    class KafkaTopics {
+        <<constants>>
+        +PAYMENT_EVENTS
+        +PAYMENT_EVENTS_DLQ
+        +RECONCILIATION_EVENTS
+    }
+    class PaymentCompletedEvent {
+        <<record>>
+        +String paymentRef
+        +Long customerId
+        +String phone
+        +String billerName
+        +BigDecimal billAmount
+        +BigDecimal serviceFee
+        +BigDecimal totalAmount
+        +PreferredLanguage preferredLanguage
+    }
+    class PaymentFailedEvent {
+        <<record>>
+        +String paymentRef
+        +Long customerId
+        +String failureReason
+        +BigDecimal totalAmount
+        +PreferredLanguage preferredLanguage
+    }
+    class PaymentUnknownEvent {
+        <<record>>
+        +String paymentRef
+        +Long customerId
+        +BigDecimal totalAmount
+        +PreferredLanguage preferredLanguage
+    }
+    class PaymentNotificationEvent {
+        <<record>>
+        +String eventType
+        +String paymentRef
+        +Long customerId
+        +String billerName
+        +BigDecimal totalAmount
+        +PreferredLanguage preferredLanguage
+    }
+    class BillerResultReceived {
+        <<record>>
+        +String paymentReference
+        +BillerResult result
+        +String failureReason
+        +String billerReference
     }
     class BillerResult {
         <<enumeration>>
-        Accepted
-        Success
-        Failed
-        Timeout
+        ACCEPTED
+        SUCCESS
+        FAILED
+        TIMEOUT
     }
     class PreferredLanguage {
         <<enumeration>>
@@ -90,20 +120,16 @@ namespace Common {
     }
 }
 
-namespace Auth_Module {
+namespace Authentication_Module {
     class AuthController {
         <<controller>>
-        +register(request)
-        +login(request)
-        +refresh(request)
-        +logout(request)
+        +register(RegisterRequest) AuthResponse
+        +login(LoginRequest) AuthResponse
     }
     class AuthService {
         <<interface>>
-        +register(request)
-        +login(request)
-        +refreshToken(token)
-        +logout(token)
+        +register(RegisterRequest) AuthResponse
+        +login(LoginRequest) AuthResponse
     }
     class AuthServiceImpl {
         <<service>>
@@ -120,49 +146,116 @@ namespace Auth_Module {
     }
     class JwtTokenProvider {
         <<component>>
-        +generateAccessToken(user)
-        +generateRefreshToken()
-        +validateToken(token)
-        +extractUsername(token)
+        +generateToken(CustomUserDetails) String
+        +validateToken(token) boolean
+        +extractUsername(token) String
     }
     class CustomUserDetailsService {
         <<service>>
-        +loadUserByUsername(phone)
+        +loadUserByUsername(phone) UserDetails
     }
-    class RefreshTokenRepository {
+    class CustomUserDetails {
+        +Long userId
+        +String phoneNumber
+        +Role role
+    }
+}
+
+namespace Wallet_Module {
+    class WalletController {
+        <<controller>>
+        +getMyBalance()
+        +getCustomerBalance(customerId)
+        +getMyTransactions()
+        +topUpByCard(CardTopUpRequest)
+        +topUpByAgentCash(AgentCashTopUpRequest)
+    }
+    class AccountController {
+        <<controller>>
+        +getMyProfile() AccountProfileResponse
+    }
+    class WalletService {
+        <<service>>
+        +createCustomerAccount() Customer
+        +getAccountProfile(userId) AccountProfileResponse
+        +getCustomerProfile(userId) CustomerProfileDto
+        +getBalance(walletId) WalletBalanceDto
+        +getBalanceForActor(targetId, actorId, role) WalletBalanceDto
+        +getTransactionHistory() PagedTransactionHistoryResponse
+        +topUpByCard(userId, request) TopUpResponse
+        +topUpByAgentCash(agentId, customerId, request) TopUpResponse
+        +holdFunds(walletId, paymentId, userId, amount, reason)
+        +captureHold(walletId, paymentId, userId, total, fee, reason)
+        +releaseHold(walletId, paymentId, userId, amount, reason)
+        +getLedgerEntriesByPaymentId(paymentId) List
+    }
+    class AccountRepository {
         <<repository>>
     }
-    class RefreshToken {
-        +String tokenId
-        +String userId
-        +String tokenHash
-        +String deviceInfo
-        +Boolean revoked
-        +DateTime expiresAt
-        +DateTime revokedAt
-        +DateTime createdAt
+    class WalletRepository {
+        <<repository>>
+        +findByIdForUpdate(id) Optional
+        +findByUserIdForUpdate(userId) Optional
+        +findByWalletTypeForUpdate(type) Optional
     }
-    class RegisterRequest {
-        <<DTO>>
+    class LedgerEntryRepository {
+        <<appendonly>>
+        +save(LedgerEntry) LedgerEntry
+        +saveAll(Iterable) List
+        +sumAmountByWalletIdAndBalanceType(walletId, bucket) BigDecimal
+    }
+    class Account {
+        <<abstract>>
+        +Long id
+        +Role role
         +String fullName
         +String phoneNumber
         +String email
-        +String password
+        +String passwordHash
+        +String nationalId
         +PreferredLanguage preferredLanguage
+        +AccountStatus status
+        +Boolean isManuallyBlocked
+        +Instant blockedUntil
+        +Instant lastLoginAt
     }
-    class LoginRequest {
-        <<DTO>>
-        +String phoneNumber
-        +String password
-        +String deviceInfo
+    class Customer {
+        +VerificationLevel verificationLevel
     }
-    class AuthResponse {
-        <<DTO>>
-        +String accessToken
-        +String refreshToken
-        +String tokenType
-        +long expiresIn
-        +Role role
+    class Agent {
+        +String shopName
+        +String terminalId
+    }
+    class StaffAccount {
+        <<abstract>>
+    }
+    class SupportAccount
+    class AdminAccount
+    class Wallet {
+        +Long id
+        +Long userId
+        +WalletType walletType
+        +String currency
+        +Long version
+    }
+    class LedgerEntry {
+        <<immutable>>
+        +Long id
+        +Long walletId
+        +Long paymentId
+        +TransactionType entryType
+        +BalanceBucket balanceType
+        +TopUpMethod topupMethod
+        +BigDecimal amount
+        +String reason
+        +Instant createdAt
+    }
+    class RefundRequest {
+        <<entity>>
+        +Long id
+        +Long paymentId
+        +BigDecimal refundAmount
+        +RefundStatus status
     }
     class Role {
         <<enumeration>>
@@ -171,171 +264,106 @@ namespace Auth_Module {
         SUPPORT
         ADMIN
     }
-}
-
-namespace Wallet_Module {
-    class WalletController {
-        <<controller>>
-    }
-    class AccountController {
-        <<controller>>
-    }
-    class WalletService {
-        <<service>>
-        +createCustomerAccount()
-        +upgradeToVerified()
-        +blockAccount()
-        +unblockAccount()
-        +topUp()
-        +hold()
-        +release()
-        +charge()
-        +creditFee()
-        +creditCommission()
-        +creditRefund()
-        +getAccountInfo()
-    }
-    class WalletServiceImpl
-    class AccountRepository {
-        <<repository>>
-    }
-    class LedgerRepository {
-        <<repository>>
-    }
-    class Account {
-        <<abstract>>
-        +String accountId
-        +Role role
-        +String name
-        +String phone
-        +String email
-        +String passwordHash
-        +String nationalId
-        +PreferredLanguage preferredLanguage
-        +AccountStatus status
-        +DateTime blockedUntil
-        +Boolean isManuallyBlocked
-        +DateTime lastLoginAt
-    }
-    class Customer {
-        +VerificationLevel verificationLevel
-    }
-    class Agent {
-        +Decimal commissionRate
-        +String shopName
-        +String terminalId
-    }
-    class StaffAccount {
-        +String employeeCode
-    }
-    class Wallet {
-        +String walletId
-        +WalletType walletType
-        +/Decimal availableBalance
-        +/Decimal heldBalance
-    }
-    class LedgerEntry {
-        <<immutable>>
-        +String entryId
-        +Decimal amount
-        +TransactionType type
-        +BalanceBucket bucket
-        +TopUpMethod method
-        +String paymentRef
-        +String description
-        +DateTime createdAt
-    }
-    class Refund {
-        +String refundId
-        +String paymentRef
-        +Decimal amount
-        +RefundStatus status
-        +String requestedBy
-        +DateTime requestedAt
-        +String approvedBy
-        +DateTime decidedAt
-        +String decisionNote
-    }
     class VerificationLevel {
         <<enumeration>>
-        Basic
-        Verified
+        BASIC
+        VERIFIED
     }
     class AccountStatus {
         <<enumeration>>
-        Active
-        Blocked
+        ACTIVE
+        BLOCKED
     }
     class WalletType {
         <<enumeration>>
-        Customer
-        Agent
-        Platform
+        CUSTOMER
+        AGENT
+        PLATFORM
     }
     class TransactionType {
         <<enumeration>>
-        TopUp
-        Hold
-        Release
-        Charge
-        Refund
-        FeeIncome
-        Commission
+        TOP_UP
+        HOLD
+        RELEASE
+        CHARGE
+        REFUND
+        FEE_INCOME
+        COMMISSION
     }
     class BalanceBucket {
         <<enumeration>>
-        Available
-        Held
+        AVAILABLE
+        HELD
     }
     class TopUpMethod {
         <<enumeration>>
-        Card
-        AgentCash
+        CARD
+        AGENT_CASH
     }
     class RefundStatus {
         <<enumeration>>
-        Pending
-        Approved
-        Rejected
-        Completed
+        PENDING
+        APPROVED
+        REJECTED
+        COMPLETED
     }
 }
 
 namespace Biller_Module {
     class CatalogController {
         <<controller>>
+        +listActiveBillers()
+        +getBillerServices(billerId)
+        +createBiller()
+        +updateBiller()
+        +disableBiller()
+        +createService()
+        +disableService()
     }
     class CatalogService {
-        <<service>>
-        +getService()
-        +getBiller()
-        +listActiveBillers()
-        +addBiller()
+        <<interface>>
+        +listActiveBillersGroupedByCategory()
+        +getServicesByBiller(billerId)
+        +getActiveBiller(billerId) Biller
+        +findBillerById(billerId) Optional
+        +findServiceById(serviceId) Optional
+        +createBiller()
         +updateBiller()
         +disableBiller()
     }
-    class CatalogServiceImpl
+    class CatalogServiceImpl {
+        <<service>>
+    }
     class BillerRepository {
         <<repository>>
     }
+    class BillerServiceRepository {
+        <<repository>>
+    }
     class Biller {
-        +String billerId
+        +Long id
+        +String code
         +String name
         +String category
-        +ProcessingMode processingMode
-        +Boolean isActive
+        +ProcessingMode integrationType
+        +Integer timeoutSeconds
+        +BillerStatus status
     }
-    class Service {
-        +String serviceId
+    class BillerService {
+        +Long id
         +String name
-        +Decimal minAmount
-        +Decimal maxAmount
-        +Boolean isActive
+        +BigDecimal minAmount
+        +BigDecimal maxAmount
+        +BillerStatus status
     }
     class InputField {
-        +String name
+        +Long id
+        +String fieldName
+        +String displayName
         +String dataType
         +Boolean required
+        +String validationRule
+        +Integer displayOrder
     }
     class ProcessingMode {
         <<enumeration>>
@@ -343,437 +371,548 @@ namespace Biller_Module {
         ASYNC_CALLBACK
         BATCH
     }
+    class BillerStatus {
+        <<enumeration>>
+        ACTIVE
+        DISABLED
+    }
 }
 
 namespace Fee_Module {
-    class FeeConfigController {
+    class AdminPromotionController {
         <<controller>>
+        +createPromotion()
+        +listPromotions()
+        +deactivatePromotion(id)
     }
     class FeeService {
-        <<service>>
-        +calculateFee()
-        +calculateCommission()
-        +updateFeeRule()
-        +updateLimitConfig()
+        <<interface>>
+        +calculateFee(serviceId, amount) BigDecimal
+        +createPromotion(request, adminId) PromotionResponse
+        +listPromotions() List
+        +deactivatePromotion(id, adminId)
     }
-    class FeeServiceImpl
+    class FeeServiceImpl {
+        <<service>>
+    }
     class FeeRuleRepository {
         <<repository>>
     }
-    class FeeStrategy {
-        <<interface>>
-        +compute()
+    class PromotionRepository {
+        <<repository>>
     }
-    class FixedFee
-    class PercentageFee
-    class TieredFee
+    class FeeStrategy {
+        <<strategy>>
+        +supportedType() FeeType
+        +compute(FeeRule, BigDecimal) BigDecimal
+    }
+    class FixedFeeStrategy
+    class PercentageFeeStrategy
+    class TieredFeeStrategy
     class FeeRule {
-        +String ruleId
-        +String serviceId
-        +FeeType type
-        +Decimal fixedAmount
-        +Decimal percentage
-        +Decimal minFee
-        +Decimal tierThreshold
-        +Decimal aboveTierAmount
+        +Long id
+        +Long serviceId
+        +FeeType feeType
+        +BigDecimal fixedAmount
+        +BigDecimal percentageRate
+        +BigDecimal minFee
+        +BigDecimal tierThreshold
+        +BigDecimal feeAboveThreshold
+        +BillerStatus status
     }
     class Promotion {
-        +String promotionId
-        +String billerId
-        +Date startDate
-        +Date endDate
+        +Long id
+        +Long billerId
+        +String description
+        +LocalDate startDate
+        +LocalDate endDate
+        +Boolean active
     }
     class FeeType {
         <<enumeration>>
-        Fixed
-        Percentage
-        Tiered
+        FIXED
+        PERCENTAGE
+        TIERED
     }
-}
-
-namespace Fraud_Module {
-    class FraudService {
-        <<service>>
-        +check(context)
-    }
-    class FraudServiceImpl
-    class FraudContext {
-        <<DTO>>
-        +String customerId
-        +Money amount
-        +Decimal paidToday
-        +Decimal dailyLimit
-        +int recentPaymentCount
-        +Boolean isBlocked
-    }
-    class FraudRule {
-        <<interface>>
-        +evaluate()
-        +setNext()
-    }
-    class DailyLimitRule
-    class SingleLimitRule
-    class VelocityRule
-    class BlockedAccountRule
 }
 
 namespace Integration_Module {
     class CallbackController {
         <<controller>>
+        +handleTopUpNetCallback(rawBody, signature) CallbackAckResponse
     }
     class BillerGatewayService {
         <<service>>
-        +inquire()
-        +pay()
-        +queryStatus()
-        +handleCallback()
+        +inquire(BillerInquiryRequest) BillerInquiryResponse
+        +pay(BillerPaymentRequest) BillerPaymentResponse
+        +queryStatus(billerCode, ref) BillerPaymentResponse
+        +handleTopUpNetCallback(rawBody, sig) CallbackAckResponse
+        +parseSettlementFile(billerCode, content) List
     }
-    class BillerGatewayServiceImpl
-    class BillerAdapterFactory
+    class BillerAdapterFactory {
+        <<factory>>
+        +getAdapter(billerCode) BillerAdapter
+        +supports(billerCode) boolean
+    }
     class BillerAdapter {
-        <<interface>>
-        +inquire()
-        +pay()
-        +queryStatus()
+        <<adapter>>
+        +billerCode() String
+        +inquire(BillerInquiryRequest) BillerInquiryResponse
+        +pay(BillerPaymentRequest) BillerPaymentResponse
+        +queryStatus(paymentRef) BillerPaymentResponse
+        +parseSettlementFile(content) List
     }
-    class ElectroCoAdapter
-    class AquaCoAdapter
-    class TopUpNetAdapter
-    class NetCoAdapter
+    class AbstractHttpBillerAdapter {
+        <<abstract>>
+    }
+    class ElectroCoAdapter {
+        +REST v2 + HMAC + Piasters
+    }
+    class AquaCoAdapter {
+        +SOAP XML
+    }
+    class TopUpNetAdapter {
+        +Async REST + HMAC Callback
+    }
+    class HmacSignatureVerifier {
+        <<component>>
+        +verify(payload, signature, secret) boolean
+    }
+    class BillerCallbackRepository {
+        <<repository>>
+    }
+    class BillerCallback {
+        +Long id
+        +Long billerId
+        +Long paymentId
+        +String externalEventId
+        +String callbackReference
+        +CallbackProcessingStatus processingStatus
+    }
+    class CallbackProcessingStatus {
+        <<enumeration>>
+        RECEIVED
+        PROCESSED
+        DUPLICATE_IGNORED
+        INVALID_SIGNATURE
+        STATE_MISMATCH
+    }
 }
 
 namespace Payment_Module {
     class PaymentController {
         <<controller>>
+        +createInquiry()
+        +getInquiry(id)
+        +pay(idempotencyKey, request)
+        +getMyPayments()
+        +getPaymentByReference(reference)
+        +getSupportPaymentDetails(reference)
     }
     class PaymentService {
         <<service>>
-        +inquire()
-        +pay()
-        +requestRefund()
-        +reviewRefund()
-        +findByReference()
-        +getDailyTotals()
+        +createInquiry(customerId, request) BillInquiryResponse
+        +getInquiry(customerId, inquiryId) BillInquiryResponse
+        +pay(customerId, idempotencyKey, request) PaymentResponse
+        +resolveFromCallbackOrRecon(ref, result, reason, billerRef, raw)
+        +recordInconclusiveUnknownRetry(ref, retryOffsets, raw)
+        +getCustomerPayments(customerId, page, size) PagedPaymentResponse
+        +getPaymentByReference(customerId, ref) PaymentResponse
+        +getSupportPaymentDetail(ref) SupportPaymentDetailResponse
+        +findPaymentsForDate(billerId, date) List
     }
-    class PaymentServiceImpl
+    class PaymentTransitionService {
+        <<service>>
+        +transition(Payment, PaymentStatus, event, reason, raw) Payment
+    }
+    class BillerResultEventListener {
+        <<observer>>
+        +onBillerResultReceived(BillerResultReceived)
+    }
     class PaymentRepository {
+        <<repository>>
+    }
+    class PaymentTransitionRepository {
         <<repository>>
     }
     class BillInquiryRepository {
         <<repository>>
     }
-    class IdempotencyRepository {
+    class IdempotencyRecordRepository {
         <<repository>>
     }
     class BillInquiry {
-        +String inquiryId
-        +String customerId
-        +String billerId
-        +String serviceId
-        +Map inputValues
-        +Decimal billAmount
-        +Decimal serviceFee
-        +Decimal totalAmount
-        +DateTime createdAt
-        +DateTime expiresAt
+        +Long id
+        +Long customerId
+        +Long billerId
+        +Long serviceId
+        +BigDecimal billAmount
+        +BigDecimal serviceFee
+        +BigDecimal totalAmount
+        +Instant expiresAt
     }
     class Payment {
-        +String paymentId
+        +Long id
         +String reference
-        +String idempotencyKey
-        +String inquiryId
-        +String customerId
-        +String agentId
-        +String billerId
-        +String serviceId
-        +Decimal billAmount
-        +Decimal serviceFee
-        +Decimal totalAmount
-        +PaymentStatus status
+        +Long inquiryId
+        +Long customerId
+        +Long fundingWalletId
+        +Long billerId
+        +Long serviceId
+        +BigDecimal billAmount
+        +BigDecimal serviceFee
+        +BigDecimal totalAmount
+        +PaymentStatus state
         +String failureReason
-        +int retryCount
-        +DateTime nextRetryAt
-        +DateTime createdAt
-        +DateTime completedAt
-        +Map inputValues
-    }
-    class PaymentState {
-        <<interface>>
-        +next()
+        +int unknownRetryCount
+        +Instant unknownSince
+        +Instant nextRetryAt
+        +Long version
     }
     class PaymentTransition {
-        +PaymentStatus from
-        +PaymentStatus to
-        +DateTime at
-        +String billerResponse
+        +Long id
+        +PaymentStatus fromState
+        +PaymentStatus toState
+        +String event
+        +String reason
+        +Instant transitionedAt
     }
     class IdempotencyRecord {
-        +String customerId
-        +String key
+        +Long id
+        +Long customerId
+        +String idempotencyKey
         +String payloadHash
-        +DateTime expiresAt
+        +Long paymentId
+        +Instant expiresAt
     }
-    class RetryCommand {
+    class PaymentState {
+        <<state>>
+        +from(PaymentStatus) PaymentState
+        +status() PaymentStatus
+        +transitionTo(PaymentStatus) PaymentState
+    }
+    class Initiated
+    class FundsHeld
+    class SentToBiller
+    class Unknown
+    class Failed
+    class TerminalState
+    class PaymentCommand {
         <<command>>
         +execute()
     }
+    class RetryUnknownPaymentCommand {
+        -String paymentReference
+        +execute()
+    }
+    class UnknownPaymentRetryScheduler {
+        <<scheduler>>
+        +retryDueUnknownPayments()
+    }
     class PaymentStatus {
         <<enumeration>>
-        Initiated
-        FundsHeld
-        SentToBiller
-        Unknown
-        Completed
-        Failed
-        Refunded
-        Rejected
+        INITIATED
+        FUNDS_HELD
+        SENT_TO_BILLER
+        UNKNOWN
+        COMPLETED
+        FAILED
+        REFUNDED
+        REJECTED
     }
 }
 
 namespace Notification_Module {
+    class NotificationController {
+        <<controller>>
+        +getMyNotifications(page, size) Page
+    }
+    class NotificationKafkaListener {
+        <<kafka-consumer>>
+        +onPaymentNotificationEvent(PaymentNotificationEvent)
+    }
     class NotificationService {
         <<service>>
-        +onPaymentCompleted()
-        +onPaymentFailed()
-        +onPaymentUnknown()
-        +onAccountUpgraded()
-        +onRefundRejected()
-        +retryUndelivered()
+        +onPaymentCompleted(PaymentCompletedEvent)
+        +onPaymentFailed(PaymentFailedEvent)
+        +onPaymentUnknown(PaymentUnknownEvent)
+        +handleKafkaNotificationEvent(PaymentNotificationEvent)
+        +retryPendingNotifications()
+        +getCustomerNotifications(userId, pageable) Page
     }
-    class NotificationServiceImpl
     class NotificationRepository {
         <<repository>>
     }
     class ChannelSender {
         <<interface>>
-        +send()
+        +supportedChannel() Channel
+        +send(Notification)
     }
     class SmsSender
-    class EmailSender
     class PushSender
+    class EmailSender
     class Notification {
-        +String notificationId
-        +String recipientId
-        +String paymentRef
+        +Long id
+        +Long userId
+        +Long paymentId
         +Channel channel
+        +String messageType
         +String message
+        +PreferredLanguage language
         +DeliveryStatus status
         +int retryCount
-        +DateTime nextRetryAt
+        +Instant nextRetryAt
     }
     class Channel {
         <<enumeration>>
         SMS
-        Email
-        Push
+        EMAIL
+        PUSH
     }
     class DeliveryStatus {
         <<enumeration>>
-        Pending
-        Delivered
-        Undelivered
+        PENDING
+        DELIVERED
+        UNDELIVERED
     }
 }
 
 namespace Reconciliation_Module {
     class ReconciliationController {
         <<controller>>
+        +runReconciliation(RunReconciliationRequest)
+        +listReports()
+        +getReport(reportId)
+        +reviewItem(itemId, ReviewReconciliationItemRequest)
     }
     class ReconciliationService {
         <<service>>
-        +reconcile()
-        +getReport()
-        +reviewDiscrepancy()
+        +submitSettlement(billerId, date, fileType, fileName, content) SettlementFile
+        +recordMissingSettlement(billerId, date, reason) SettlementFile
+        +processReconciliation(ReconciliationRequestedEvent) ReconciliationReport
+        +listReports() List
+        +getReport(reportId) ReconciliationReportResponse
+        +reviewItem(itemId, reviewerId, note) ReconciliationItemResponse
     }
-    class ReconciliationServiceImpl
-    class ReportRepository {
+    class ReconciliationKafkaListener {
+        <<kafka-consumer>>
+        +consume(ReconciliationRequestedEvent)
+    }
+    class ReconciliationRequestedEvent {
+        <<record>>
+        +Long billerId
+        +String billerCode
+        +Long settlementFileId
+        +LocalDate businessDate
+        +List records
+    }
+    class SettlementFileRepository {
+        <<repository>>
+    }
+    class ReconciliationReportRepository {
+        <<repository>>
+    }
+    class ReconciliationItemRepository {
         <<repository>>
     }
     class SettlementFile {
-        +String fileId
-        +String billerId
-        +Date businessDate
+        +Long id
+        +Long billerId
+        +LocalDate businessDate
         +SettlementFileStatus status
+        +Integer recordCount
     }
     class ReconciliationReport {
-        +String reportId
-        +Date businessDate
+        +Long id
+        +Long settlementFileId
+        +LocalDate businessDate
         +int matchedCount
         +int mismatchCount
+        +int missingCount
     }
-    class Discrepancy {
-        +String discrepancyId
-        +String paymentRef
+    class ReconciliationItem {
+        +Long id
+        +Long reportId
+        +Long paymentId
+        +String paymentReference
         +String internalStatus
         +String billerStatus
+        +String discrepancyType
         +ReviewStatus reviewStatus
-        +String reviewedBy
+        +Long reviewedBy
         +String reviewNote
     }
     class SettlementFileStatus {
         <<enumeration>>
-        Processed
-        Failed
-        Missing
+        PROCESSED
+        FAILED
+        MISSING
     }
     class ReviewStatus {
         <<enumeration>>
-        Open
-        Reviewed
+        OPEN
+        REVIEWED
     }
 }
 
 %% ---------- Common ----------
-DomainEvent <|-- PaymentCompleted
-DomainEvent <|-- PaymentFailed
-DomainEvent <|-- PaymentUnknown
-DomainEvent <|-- AccountUpgraded
-DomainEvent <|-- RefundRejected
-DomainEvent <|-- BillerResultReceived
+DomainEventPublisher <|.. SpringEventPublisher
+DomainEventPublisher <|.. KafkaEventPublisher
+KafkaEventPublisher ..> KafkaTopics : publishes to
+KafkaEventPublisher ..> PaymentNotificationEvent : serializes
 BillerResultReceived --> BillerResult
-AuditServiceImpl ..|> AuditService
-AuditServiceImpl --> AuditRepository
-AuditRepository ..> AuditLog
+AuditService --> AuditLogRepository
+AuditLogRepository ..> AuditLog
+ConfigurationService --> ConfigurationRepository
+ConfigurationRepository ..> Configuration
 
-%% ---------- Auth Module ----------
+%% ---------- Authentication ----------
 AuthController --> AuthService
-AuthController ..> RegisterRequest
-AuthController ..> LoginRequest
-AuthController ..> AuthResponse
-AuthServiceImpl ..|> AuthService
-AuthServiceImpl --> RefreshTokenRepository
+AuthService <|.. AuthServiceImpl
 AuthServiceImpl --> JwtTokenProvider
-RefreshTokenRepository ..> RefreshToken
 SecurityConfig --> JwtAuthenticationFilter
 JwtAuthenticationFilter --> JwtTokenProvider
 JwtAuthenticationFilter --> CustomUserDetailsService
-AuthResponse --> Role
+CustomUserDetailsService ..> CustomUserDetails : builds
 
-%% ---------- Wallet: controller > service > repository > entity ----------
+%% ---------- Wallet ----------
 WalletController --> WalletService
 AccountController --> WalletService
-WalletServiceImpl ..|> WalletService
-WalletServiceImpl --> AccountRepository
-WalletServiceImpl --> LedgerRepository
+WalletService --> AccountRepository
+WalletService --> WalletRepository
+WalletService --> LedgerEntryRepository
 AccountRepository ..> Account
-LedgerRepository ..> LedgerEntry
+WalletRepository ..> Wallet
+LedgerEntryRepository ..> LedgerEntry
 Account <|-- Customer
 Account <|-- Agent
 Account <|-- StaffAccount
+StaffAccount <|-- SupportAccount
+StaffAccount <|-- AdminAccount
 Account --> Role
-Account "0..1" *-- "1" Wallet : owns
-Wallet "1" *-- "*" LedgerEntry : records
 Account --> PreferredLanguage
 Account --> AccountStatus
 Customer --> VerificationLevel
+Account "0..1" *-- "1" Wallet : owns
+Wallet "1" *-- "*" LedgerEntry : records
 Wallet --> WalletType
 LedgerEntry --> TransactionType
 LedgerEntry --> BalanceBucket
 LedgerEntry --> TopUpMethod
-Refund --> RefundStatus
+RefundRequest --> RefundStatus
 
-%% ---------- Biller catalog ----------
+%% ---------- Biller Catalog ----------
 CatalogController --> CatalogService
-CatalogServiceImpl ..|> CatalogService
+CatalogService <|.. CatalogServiceImpl
 CatalogServiceImpl --> BillerRepository
+CatalogServiceImpl --> BillerServiceRepository
 BillerRepository ..> Biller
-Biller "1" *-- "1..*" Service : provides
-Service "1" *-- "1..*" InputField : requires
+BillerServiceRepository ..> BillerService
+Biller "1" *-- "0..*" BillerService : provides
+BillerService "1" *-- "0..*" InputField : requires
 Biller --> ProcessingMode
+Biller --> BillerStatus
 
-%% ---------- Fee ----------
-FeeConfigController --> FeeService
-FeeServiceImpl ..|> FeeService
+%% ---------- Fee (Pattern #1: Strategy) ----------
+AdminPromotionController --> FeeService
+FeeService <|.. FeeServiceImpl
 FeeServiceImpl --> FeeRuleRepository
+FeeServiceImpl --> PromotionRepository
 FeeRuleRepository ..> FeeRule
-FeeServiceImpl ..> FeeStrategy : selects
-FeeStrategy <|.. FixedFee
-FeeStrategy <|.. PercentageFee
-FeeStrategy <|.. TieredFee
-FeeServiceImpl ..> Promotion : checks
-FeeServiceImpl ..> LimitConfig : updates
+PromotionRepository ..> Promotion
+FeeServiceImpl --> FeeStrategy : selects via EnumMap
+FeeStrategy <|.. FixedFeeStrategy
+FeeStrategy <|.. PercentageFeeStrategy
+FeeStrategy <|.. TieredFeeStrategy
 FeeRule --> FeeType
 
-%% ---------- Fraud ----------
-FraudServiceImpl ..|> FraudService
-FraudServiceImpl o-- FraudRule : chain
-FraudRule <|.. DailyLimitRule
-FraudRule <|.. SingleLimitRule
-FraudRule <|.. VelocityRule
-FraudRule <|.. BlockedAccountRule
-FraudRule ..> FraudContext
-FraudServiceImpl ..> LimitConfig : reads
-
-%% ---------- Integration ----------
+%% ---------- Integration (Patterns #3 Adapter & #4 Factory) ----------
 CallbackController --> BillerGatewayService
-BillerGatewayServiceImpl ..|> BillerGatewayService
-BillerGatewayServiceImpl --> BillerAdapterFactory
-BillerAdapterFactory ..> BillerAdapter : creates
-BillerAdapter <|.. ElectroCoAdapter
-BillerAdapter <|.. AquaCoAdapter
-BillerAdapter <|.. TopUpNetAdapter
-BillerAdapter <|.. NetCoAdapter
+BillerGatewayService --> BillerAdapterFactory
+BillerGatewayService --> BillerCallbackRepository
+BillerGatewayService --> HmacSignatureVerifier
+BillerCallbackRepository ..> BillerCallback
+BillerCallback --> CallbackProcessingStatus
+BillerAdapterFactory --> BillerAdapter : resolves by code
+BillerAdapter <|.. AbstractHttpBillerAdapter
+AbstractHttpBillerAdapter <|-- ElectroCoAdapter
+AbstractHttpBillerAdapter <|-- AquaCoAdapter
+AbstractHttpBillerAdapter <|-- TopUpNetAdapter
 
-%% ---------- Payment ----------
+%% ---------- Payment (Patterns #5 State & #6 Command) ----------
 PaymentController --> PaymentService
-PaymentServiceImpl ..|> PaymentService
-PaymentServiceImpl --> PaymentRepository
-PaymentServiceImpl --> BillInquiryRepository
-PaymentServiceImpl --> IdempotencyRepository
+PaymentService --> PaymentTransitionService
+PaymentService --> PaymentRepository
+PaymentService --> PaymentTransitionRepository
+PaymentService --> BillInquiryRepository
+PaymentService --> IdempotencyRecordRepository
+PaymentTransitionService ..> PaymentState : validates
+PaymentState <|-- Initiated
+PaymentState <|-- FundsHeld
+PaymentState <|-- SentToBiller
+PaymentState <|-- Unknown
+PaymentState <|-- Failed
+PaymentState <|-- TerminalState
 PaymentRepository ..> Payment
+PaymentTransitionRepository ..> PaymentTransition
 BillInquiryRepository ..> BillInquiry
-IdempotencyRepository ..> IdempotencyRecord
+IdempotencyRecordRepository ..> IdempotencyRecord
 Payment "0..1" --> "0..1" BillInquiry : inquiry
 Payment "1" *-- "1..*" PaymentTransition : history
-Payment --> PaymentState
 Payment --> PaymentStatus
-PaymentServiceImpl ..> RetryCommand : schedules
+BillerResultEventListener --> PaymentService : resolves callback
+PaymentCommand <|.. RetryUnknownPaymentCommand
+UnknownPaymentRetryScheduler ..> RetryUnknownPaymentCommand : invokes
+RetryUnknownPaymentCommand --> PaymentService : resolves or records retry
 
-%% ---------- Notification ----------
-NotificationServiceImpl ..|> NotificationService
-NotificationServiceImpl --> NotificationRepository
+%% ---------- Notification (Pattern #2: Observer + Kafka) ----------
+NotificationController --> NotificationService
+NotificationKafkaListener --> NotificationService : consumes Kafka
+NotificationService --> NotificationRepository
 NotificationRepository ..> Notification
-NotificationServiceImpl ..> ChannelSender : uses
+NotificationService --> ChannelSender : dispatches per channel
 ChannelSender <|.. SmsSender
-ChannelSender <|.. EmailSender
 ChannelSender <|.. PushSender
+ChannelSender <|.. EmailSender
 Notification --> Channel
 Notification --> DeliveryStatus
 
-%% ---------- Reconciliation ----------
+%% ---------- Reconciliation (Kafka) ----------
 ReconciliationController --> ReconciliationService
-ReconciliationServiceImpl ..|> ReconciliationService
-ReconciliationServiceImpl --> ReportRepository
-ReportRepository ..> ReconciliationReport
-ReconciliationServiceImpl ..> SettlementFile : reads
+ReconciliationKafkaListener --> ReconciliationService : consumes Kafka
+ReconciliationService --> SettlementFileRepository
+ReconciliationService --> ReconciliationReportRepository
+ReconciliationService --> ReconciliationItemRepository
+SettlementFileRepository ..> SettlementFile
+ReconciliationReportRepository ..> ReconciliationReport
+ReconciliationItemRepository ..> ReconciliationItem
+ReconciliationService ..> ReconciliationRequestedEvent : publishes post-commit
 SettlementFile --> SettlementFileStatus
-ReconciliationReport "1" *-- "*" Discrepancy
-Discrepancy --> ReviewStatus
+ReconciliationReport "1" *-- "*" ReconciliationItem : contains
+ReconciliationItem --> ReviewStatus
 
-%% ---------- BETWEEN MODULES: service interfaces and events only ----------
-AuthServiceImpl ..> WalletService : creates customer & wallet
-AuthServiceImpl ..> AccountRepository : authenticates user
-AuthServiceImpl ..> AuditService : audits registration & login
-CustomUserDetailsService ..> AccountRepository : loads user details
-PaymentServiceImpl ..> FraudService : fraud check
-PaymentServiceImpl ..> FeeService : fee
-PaymentServiceImpl ..> WalletService : hold charge release
-PaymentServiceImpl ..> BillerGatewayService : call biller
-PaymentServiceImpl ..> CatalogService : read catalog
-PaymentServiceImpl ..> EventPublisher : publish events
-PaymentServiceImpl ..> AuditService : audit
-PaymentServiceImpl ..> BillerResultReceived : listens
-BillerGatewayServiceImpl ..> CatalogService : processing mode
-BillerGatewayServiceImpl ..> EventPublisher : publish result
-NotificationServiceImpl ..> PaymentCompleted : listens
-NotificationServiceImpl ..> PaymentFailed : listens
-NotificationServiceImpl ..> PaymentUnknown : listens
-NotificationServiceImpl ..> AccountUpgraded : listens
-NotificationServiceImpl ..> RefundRejected : listens
-ReconciliationServiceImpl ..> PaymentService : compares
-ReconciliationServiceImpl ..> AuditService : audit
-WalletServiceImpl ..> EventPublisher : publish upgrade
-WalletServiceImpl ..> LimitConfig : topUp bounds
-WalletServiceImpl ..> AuditService : audit
-CatalogServiceImpl ..> AuditService : audit
-FeeServiceImpl ..> AuditService : audit
+%% ---------- Cross-Module Public Contracts & Events ----------
+AuthServiceImpl ..> WalletService : createCustomerAccount
+AuthServiceImpl ..> AccountRepository : authenticate
+AuthServiceImpl ..> AuditService : audit auth
+CustomUserDetailsService ..> AccountRepository : loadUserByUsername
+WalletService ..> ConfigurationService : top-up & daily limits
+WalletService ..> AuditService : audit ledger ops
+CatalogServiceImpl ..> AuditService : audit catalog
+FeeServiceImpl ..> AuditService : audit promotions
+PaymentService ..> CatalogService : read catalog
+PaymentService ..> FeeService : calculateFee
+PaymentService ..> WalletService : hold / capture / release
+PaymentService ..> BillerGatewayService : inquire / pay
+PaymentService ..> ConfigurationService : FR-18 limits & retries
+PaymentService ..> DomainEventPublisher : publish payment events
+BillerGatewayService ..> BillerRepository : lookup biller
+BillerGatewayService ..> DomainEventPublisher : publish BillerResultReceived
+BillerResultEventListener ..> BillerResultReceived : listens
+NotificationKafkaListener ..> PaymentNotificationEvent : consumes
+NotificationService ..> ConfigurationService : retry schedule
+ReconciliationService ..> CatalogService : lookup biller
+ReconciliationService ..> BillerGatewayService : parseSettlementFile
+ReconciliationService ..> PaymentService : query & resolve UNKNOWN
+ReconciliationService ..> AuditService : audit review
+ReconciliationKafkaListener ..> ReconciliationRequestedEvent : consumes

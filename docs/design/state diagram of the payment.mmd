@@ -1,8 +1,8 @@
 stateDiagram-v2
     [*] --> Initiated : initiatePayment
 
-    Initiated --> FundsHeld : fraudAndLimitChecksPassAndFundsAvailable
-    Initiated --> Rejected : fraudLimitOrFundsCheckFails
+    Initiated --> FundsHeld : accountActiveAndLimitsPassAndFundsAvailable
+    Initiated --> Rejected : accountBlockedOrLimitOrFundsCheckFails
 
     FundsHeld --> SentToBiller : requestSentToBiller
 
@@ -20,20 +20,24 @@ stateDiagram-v2
     Refunded --> [*]
 
     note right of Unknown
-        Re-query after 1, 5, and 15 minutes.
-        If the result remains inconclusive,
-        payment stays Unknown and waits
-        for reconciliation.
-        Funds remain held.
-        No automatic refund is allowed.
+        Re-query via RetryUnknownPaymentCommand at
+        absolute offsets +1, +5, and +15 minutes
+        (UNKNOWN_RETRY_MINUTES) from unknown_since.
+        If still inconclusive, payment stays Unknown
+        and waits for nightly reconciliation.
+        Funds remain HELD; never auto-refunded.
     end note
 
     note right of Completed
-        Final. Post-completion refunds (FR-27)
-        are a separate Refund record, not a transition.
+        Final terminal state (TerminalState).
+        Held funds are captured (CHARGE) and
+        service fee is credited to PLATFORM wallet
+        (FEE_INCOME). No further transitions allowed.
     end note
 
     note right of SentToBiller
-        NetCo (BATCH): stays here until
-        next morning's result file.
+        TopUpNet (ASYNC_CALLBACK) returns ACCEPTED
+        and stays in SentToBiller with funds held
+        until the HMAC-SHA256 signed callback
+        delivers SUCCESS or FAILED.
     end note
