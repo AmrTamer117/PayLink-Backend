@@ -51,7 +51,11 @@ public class PaymentController {
     @ApiResponses({
             @ApiResponse(responseCode = "201", description = "Bill inquiry created"),
             @ApiResponse(responseCode = "400", description = "Invalid inputs or amount"),
-            @ApiResponse(responseCode = "404", description = "Active biller, service, or bill not found")
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
+            @ApiResponse(responseCode = "403", description = "Customer role required"),
+            @ApiResponse(responseCode = "404", description = "Active biller, service, or bill not found"),
+            @ApiResponse(responseCode = "502", description = "Upstream biller integration error"),
+            @ApiResponse(responseCode = "504", description = "Upstream biller timeout")
     })
     public ResponseEntity<BillInquiryResponse> createInquiry(
             @AuthenticationPrincipal CustomUserDetails principal,
@@ -69,6 +73,7 @@ public class PaymentController {
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Bill inquiry retrieved"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
             @ApiResponse(responseCode = "403", description = "Inquiry belongs to another customer"),
             @ApiResponse(responseCode = "404", description = "Inquiry not found")
     })
@@ -89,8 +94,10 @@ public class PaymentController {
     @ApiResponses({
             @ApiResponse(responseCode = "201", description = "Payment processed or idempotently replayed"),
             @ApiResponse(responseCode = "400", description = "Missing Idempotency-Key, expired inquiry, or partial amount"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
             @ApiResponse(responseCode = "403", description = "Blocked account or cross-customer inquiry"),
-            @ApiResponse(responseCode = "409", description = "Idempotency-Key reused with different payload"),
+            @ApiResponse(responseCode = "404", description = "Inquiry, biller, or wallet not found"),
+            @ApiResponse(responseCode = "409", description = "Idempotency-Key reused with different payload or inquiry consumed"),
             @ApiResponse(responseCode = "422", description = "FR-18 payment limit exceeded or insufficient wallet funds")
     })
     public ResponseEntity<PaymentResponse> createPayment(
@@ -111,7 +118,9 @@ public class PaymentController {
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Paginated payments retrieved"),
-            @ApiResponse(responseCode = "400", description = "Invalid pagination parameters")
+            @ApiResponse(responseCode = "400", description = "Invalid pagination parameters"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
+            @ApiResponse(responseCode = "403", description = "Customer role required")
     })
     public ResponseEntity<PagedPaymentResponse> getMyPayments(
             @AuthenticationPrincipal CustomUserDetails principal,
@@ -130,6 +139,7 @@ public class PaymentController {
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Full payment details retrieved"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
             @ApiResponse(responseCode = "403", description = "Support or Admin role required"),
             @ApiResponse(responseCode = "404", description = "Payment reference not found")
     })

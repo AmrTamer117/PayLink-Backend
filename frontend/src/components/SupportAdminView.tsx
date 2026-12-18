@@ -30,6 +30,7 @@ type SubTab = 'support' | 'reconciliation' | 'catalog' | 'promotions';
 export function SupportAdminView({ token, role }: Props) {
   const isAdmin = role === 'ADMIN';
   const [subTab, setSubTab] = useState<SubTab>(isAdmin ? 'catalog' : 'support');
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -122,11 +123,14 @@ export function SupportAdminView({ token, role }: Props) {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setBusy(true);
     try {
       setPayDetail(await api.getSupportPayment(token, payRef.trim()));
     } catch (err) {
       setPayDetail(null);
       setError(formatError(err));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -134,11 +138,14 @@ export function SupportAdminView({ token, role }: Props) {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setBusy(true);
     try {
       setWalletLookup(await api.getCustomerWallet(token, Number(lookupCustomerId)));
     } catch (err) {
       setWalletLookup(null);
       setError(formatError(err));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -146,6 +153,7 @@ export function SupportAdminView({ token, role }: Props) {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setBusy(true);
     try {
       const res = await api.runReconciliation(token, {
         billerId: Number(reconBillerId),
@@ -163,6 +171,8 @@ export function SupportAdminView({ token, role }: Props) {
       setTimeout(() => void loadReports(), 1200);
     } catch (err) {
       setError(formatError(err));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -376,7 +386,7 @@ export function SupportAdminView({ token, role }: Props) {
                   placeholder="PAY-XXXXXXXXXXXX"
                   required
                 />
-                <button className="btn btn-primary">Search</button>
+                <button className="btn btn-primary" disabled={busy}>Search</button>
               </form>
             </div>
 
@@ -400,7 +410,7 @@ export function SupportAdminView({ token, role }: Props) {
                   placeholder="Customer User ID (e.g. 4)"
                   required
                 />
-                <button className="btn btn-accent">Inspect</button>
+                <button className="btn btn-accent" disabled={busy}>Inspect</button>
               </form>
               {walletLookup && (
                 <div className="alert info" style={{ marginTop: 12, marginBottom: 0 }}>
@@ -510,7 +520,7 @@ export function SupportAdminView({ token, role }: Props) {
                     required
                   />
                 </div>
-                <button className="btn btn-accent">Run Reconciliation</button>
+                <button className="btn btn-accent" disabled={busy}>Run Reconciliation</button>
               </form>
               {reconSubmitResult && (
                 <div className={`alert ${reconSubmitResult.status === 202 ? 'info' : 'error'}`} style={{ marginTop: 12, marginBottom: 0 }}>

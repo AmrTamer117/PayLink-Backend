@@ -1,9 +1,16 @@
 package com.paylink.fee.controller;
 
 import com.paylink.authentication.security.CustomUserDetails;
+import com.paylink.common.config.OpenApiConfig;
 import com.paylink.fee.dto.CreatePromotionRequest;
 import com.paylink.fee.dto.PromotionResponse;
 import com.paylink.fee.service.FeeService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -24,14 +31,28 @@ import java.util.List;
 @RequestMapping("/api/v1/admin/promotions")
 @PreAuthorize("hasRole('ADMIN')")
 @RequiredArgsConstructor
+@Tag(name = "Promotions", description = "Admin promotional zero-fee campaign windows")
+@SecurityRequirement(name = OpenApiConfig.BEARER_AUTH)
 public class AdminPromotionController {
 
     private final FeeService feeService;
 
     @PostMapping
+    @Operation(
+            summary = "Create a zero-fee promotional window for a biller",
+            description = "Creates an active or scheduled promotional fee waiver (0.00 EGP service fee) for a biller."
+    )
+    @ApiResponses({
+            @ApiResponse(responseCode = "201", description = "Promotion created successfully"),
+            @ApiResponse(responseCode = "400", description = "Invalid promotion payload or date range"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
+            @ApiResponse(responseCode = "403", description = "Admin role required"),
+            @ApiResponse(responseCode = "404", description = "Biller not found")
+    })
     public ResponseEntity<PromotionResponse> createPromotion(
             @Valid @RequestBody CreatePromotionRequest request,
             Authentication authentication,
+            @Parameter(description = "Optional fallback admin user ID header when principal lacks userId")
             @RequestHeader(value = "X-Admin-User-Id", required = false) Long headerUserId) {
         Long adminUserId = resolveUserId(authentication, headerUserId);
         PromotionResponse response = feeService.createPromotion(request, adminUserId);
@@ -39,6 +60,15 @@ public class AdminPromotionController {
     }
 
     @GetMapping
+    @Operation(
+            summary = "List all promotions",
+            description = "Returns all configured promotional fee-waiver windows across billers."
+    )
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Promotions retrieved"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token"),
+            @ApiResponse(responseCode = "403", description = "Admin role required")
+    })
     public ResponseEntity<List<PromotionResponse>> getPromotions() {
         return ResponseEntity.ok(feeService.getAllPromotions());
     }
