@@ -4,15 +4,15 @@ import { Counter } from 'k6/metrics';
 import exec from 'k6/execution';
 
 /*
- * Full run: 50 workflows/s x 60s, with one inquiry and one payment per workflow
- * (100 HTTP requests/s, 6,000 requests total).
+ * Full run: 100 payment workflows/s x 60s = 6,000 payments (1 inquiry + 1 payment per workflow
+ * = 200 HTTP requests/s, 12,000 HTTP requests total; NFR-03).
  * PAYLINK_WALLET_POOL (inline JSON) or PAYLINK_WALLET_POOL_FILE (path to JSON file)
  * provides fixtures keyed by biller code. Each wallet contains:
  * { "token": "<customer JWT>", "billerId": 1, "serviceId": 1,
  *   "inputValues": { "meterNumber": "10000004" } }
  * TOPUPNET entries also require "amount": "10.00".
  * Provide enough funded customer fixtures to stay within wallet and daily limits
- * (generate them with: node load-test/prepare-wallet-pool.mjs --out /tmp/wallet-pool.json).
+ * (generate 240 wallets = 80/biller with: node load-test/prepare-wallet-pool.mjs --out /tmp/wallet-pool.json).
  *
  * API smoke: PAYLINK_SMOKE=1 runs one workflow/s for 5s against the loopback API.
  * Offline smoke: PAYLINK_SMOKE=1 PAYLINK_DRY_RUN=1 runs the k6 scenario without HTTP.
@@ -22,7 +22,7 @@ const SMOKE = __ENV.PAYLINK_SMOKE === '1';
 const DRY_RUN = __ENV.PAYLINK_DRY_RUN === '1';
 const RAW_WALLET_POOL = __ENV.PAYLINK_WALLET_POOL
   || (__ENV.PAYLINK_WALLET_POOL_FILE ? open(__ENV.PAYLINK_WALLET_POOL_FILE) : '');
-const ITERATIONS_PER_SECOND = SMOKE ? 1 : 50;
+const ITERATIONS_PER_SECOND = SMOKE ? 1 : 100;
 const DURATION_SECONDS = SMOKE ? 5 : 60;
 const REQUESTS_PER_WORKFLOW = 2;
 const REQUESTS_PER_SECOND = ITERATIONS_PER_SECOND * REQUESTS_PER_WORKFLOW;
@@ -31,8 +31,8 @@ const EXPECTED_HTTP_REQUESTS = EXPECTED_WORKFLOWS * REQUESTS_PER_WORKFLOW;
 const paymentWorkflows = new Counter('payment_workflows');
 const dryRunIterations = new Counter('dry_run_iterations');
 
-const preAllocatedVUs = SMOKE ? 1 : 100;
-const maxVUs = SMOKE ? 1 : 500;
+const preAllocatedVUs = SMOKE ? 1 : 150;
+const maxVUs = SMOKE ? 1 : 600;
 
 export const options = {
   scenarios: {

@@ -159,7 +159,7 @@ async function runWithConcurrency(items, limit, worker) {
 async function main() {
   const { outFile } = parseArgs(process.argv.slice(2));
   const baseUrl = validateLoopbackBaseUrl(process.env.PAYLINK_BASE_URL || 'http://127.0.0.1:8080');
-  const walletsPerBiller = Number.parseInt(process.env.WALLETS_PER_BILLER || '30', 10);
+  const walletsPerBiller = Number.parseInt(process.env.WALLETS_PER_BILLER || '80', 10);
   const concurrency = Number.parseInt(process.env.PROVISION_CONCURRENCY || '10', 10);
 
   if (!Number.isInteger(walletsPerBiller) || walletsPerBiller < 1) {

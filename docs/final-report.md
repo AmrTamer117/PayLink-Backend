@@ -40,30 +40,29 @@ PayLink is a bill-payment and digital-wallet backend. Customers top up a wallet 
 | REST API | **28** endpoints in validated OpenAPI 3.1 (`docs/openapi.yaml`, 0 Redocly errors) |
 | Database | **20** PostgreSQL 16 tables (Flyway `V1`-`V4`), **0** floating-point columns, **2** immutability triggers (`LEDGER_IMMUTABLE`, `AUDIT_LOG_IMMUTABLE`) |
 | AI prompt log | **13** entries (5 Phase 1 + 8 Phase 2); **9** Rejected/Fixed (3 + 6), **4** Accepted |
-| NFR-03 load test | 6,000 / 6,000 requests (99.96 req/s), 0.00% errors, 0 dropped, p95 = 30.01 ms, p99 = 39.10 ms, **0.00 EGP** ledger drift |
+| NFR-03 load test | **6,000 / 6,000 actual payments** (99.87 payments/s, 12,000 HTTP reqs at 199.75 req/s), 0.00% errors, 0 dropped, HTTP p95 = 285.27 ms, p99 = 478.55 ms, **0.00 EGP** ledger drift |
 
 <div class="pagebreak"></div>
 
 ## 1. Team and Phase 1 -> Phase 2 role rotation
 
-| GitHub handle | Phase 1 role | Phase 2 role |
+| GitHub handle | Phase 1 role | Phase 2 role | Key ownership evidence |
+| :--- | :--- | :--- | :--- |
+| `@AmrTamer117` | **Quality/DevOps Lead** | **Architecture Lead** | P1: bootstrapped Spring Boot, Docker Compose, Checkstyle, and GitHub Actions CI (`95c7eb7`), assembled Phase 1 ER/Class diagrams & report merges. P2: led Kafka notification evolution (`0aa9cac`, Prompt #9), Strategy fee TDD (`ff090bd`->`deced64`->`41bce92`), ElectroCo v2 isolation, ADR-003, Quality Analysis, and Final Report. |
+| `@OmarMustafaDev` | **Architecture Lead** | **Quality/DevOps Lead** | P1: authored all 4 behavioral UML diagrams (`2f392fb`: use-case, state, pay-a-bill & refund sequences; PR #2) and Prompts #1/#2/#5. P2: built CI/CD deploy + rollback + JaCoCo >= 70% gate (`b4f0988`..`7506af3`), Flyway V1–V3 + immutability & Hard Cases #1/#4/#7, 3 mock billers, NFR-03 k6 benchmark, and OpenAPI 3.1 contract validation. |
+| `@Amr-khaled11` | **Requirements/Product Lead** | **Integration & Core API Lead** | P1: refined `docs/requirements.md` and `docs/Report.pdf` (`ad07da8`, PR #3) and authored US-10 idempotency story (Prompt #3). P2: led Biller Adapters + Factory + TopUpNet HMAC callbacks (`6a08638`..`284feda`), Payment Orchestration + FR-18 limits, Wallet APIs, Hard Cases #2/#3/#6/#8 & NFR-05 isolation, >90% domain coverage suites, and ADR-001/002 + pattern critiques. |
+| `@Blobox8` | **Backend & Domain Modeling Lead** | **Requirements/Product Lead** | P1: early backend domain prototypes & requirements/module validation (`d5ec60d`, `842fd38`, `f2f9119`). P2: enforced Section 2.5 Payment State Machine TDD (`85aa4d5`->`e6b9510`->`e279841`), State/Command pattern critiques, initial NFR-03 k6 load script (`ca8ae38`), Deployment Comparison, and Phase 1/2 AI Prompt Log completion (`b256999`). |
+
+All three mandatory leadership tracks (**Requirements/Product Lead**, **Quality/DevOps Lead**, and **Architecture Lead**) are covered in both phases, and every member rotated to a different role between Phase 1 and Phase 2.
+
+**Contribution evidence reconciled across Git identities** (`git log --all` + `docs/prompt-log.md`; 4 team members mapped from 5 local Git author names):
+
+| Team member (Git author identities) | Visible repository work | Prompt-log entries |
 | :--- | :--- | :--- |
-| `@AmrTamer117` | **[FILL: e.g. Requirements/Product Lead]** | **[FILL]** |
-| `@OmarMustafaDev` | **[FILL]** | **[FILL]** |
-| `@Amr-khaled11` | **[FILL]** | **[FILL]** |
-| `@Blobox8` | **[FILL]** | **[FILL]** |
-
-The mandatory roles to cover across the two phases are **Requirements/Product Lead**, **Quality/DevOps Lead**, and **Architecture Lead**; each member must hold a different role in Phase 2 than in Phase 1.
-
-**Contribution evidence mined from the repository** (to support the table; derived from `git log --all` and `docs/prompt-log.md`, not from any role document):
-
-| Git author identity (commits, all branches) | Visible work | Prompt-log entries authored |
-| :--- | :--- | :--- |
-| `AmrTamer117` / `Amr Tamer` (38 + 12) | JWT/auth cleanup, fee-calculation tests and Strategy refactor, ElectroCo v2 fixes, Kafka notification workflow, repository organisation | #4 (Phase 1), #9 (Phase 2) |
-| `amr khaled` / `Amr Khaled` (28 + 9) | Exception handler + configuration service (TDD), wallet endpoints, payment inquiry/idempotent pay, biller adapters and Hard Cases #2/#3/#6/#8 E2E tests, domain-coverage suites, PR merges | #3 (Phase 1), #6, #7, #8 (Phase 2) |
-| `Omar Wael` (38) | Flyway V1/V2 migrations, wallet ledger TDD, Hard Cases #1/#4/#7 tests, mock billers, notifications, CI/CD + JaCoCo gate, NFR-03 load test, OpenAPI 3.1, ADR-002/pattern docs | #1, #2, #5 (Phase 1), #10-#13 (Phase 2) |
-| `Omar Mustafa` (13, `OmarMustafaDev`) | Pull-request merges (no authored feature commits found) | none |
-| `Blobox8` / `Albaraa` (11 + 1) | Payment state machine tests and concrete State refactor, load-test script, early tests | none (one `docs(prompt-log)` commit) |
+| `@AmrTamer117` (`AmrTamer117`, `Amr Tamer`) | Phase 1 bootstrap/CI/ER & Class diagrams; Phase 2 JWT/auth setup, Biller Catalog, Fee Strategy TDD, Kafka notifications, ElectroCo v2 migration, ADR-003, Quality Analysis, README & Final Report | #4 (P1), #9 (P2) |
+| `@OmarMustafaDev` (`Omar Wael`, `Omar Mustafa`) | Phase 1 UML sequence/state/use-case diagrams; Phase 2 Flyway V1–V3, Wallet Ledger TDD, Hard Cases #1/#4/#7, 3 Dockerized mock billers, Notifications, Kafka Reconciliation, CI/CD + JaCoCo gate + deploy/rollback, NFR-03 k6 benchmark, OpenAPI 3.1, UML alignment, PR merges | #1, #2, #5 (P1), #10–#13 (P2) |
+| `@Amr-khaled11` (`amr khaled`, `Amr Khaled`) | Phase 1 requirements & report updates; Phase 2 Exceptions/Config TDD, Wallet endpoints TDD, Biller Adapters/Factory/Callbacks TDD, Payment Orchestration + FR-18 limits TDD, Hard Cases #2/#3/#6/#8 & NFR-05, >90% domain-coverage suites, ADR-001/002, Strategy/Observer/Adapter/Factory critiques & ElectroCo v2 report | #3 (P1), #6, #7, #8 (P2) |
+| `@Blobox8` (`Blobox8`, `Albaraa`) | Early module prototypes; Phase 2 Payment State Machine TDD (concrete State pattern), State/Command critiques, `load-test/paylink-load.js`, Deployment Comparison, Prompt Log completion | Prompt-log audit commit (`b256999`) |
 
 
 <div class="pagebreak"></div>
@@ -121,7 +120,7 @@ flowchart LR
 
 ### 2.3 Quality analysis (one page; full text in `docs/quality-analysis.md`)
 
-**Performance.** *Pessimistic row locks* (`WalletRepository.findByIdForUpdate`, `PESSIMISTIC_WRITE`) serialise check-then-insert per wallet; `HardCase4ConcurrencyTest` shows exactly one of two concurrent holds succeeds. *Short transactions:* `PaymentService.pay` runs three phases, so the biller call (timeout `BILLER_TIMEOUT_SECONDS` = 10 s) holds no connection. *Indexes* (`idx_ledger_wallet_bucket`, `idx_payment_state_retry`, `idx_payment_customer_created`, `uk_idempotency_customer_key`) avoid scans on balance, retry, history, and idempotency lookups. *Async offload:* notifications leave the payment path via Kafka after commit. **Measured:** 6,000 requests at 99.96 req/s, p95 = 30.01 ms, p99 = 39.10 ms (section 5.4).
+**Performance.** *Pessimistic row locks* (`WalletRepository.findByIdForUpdate`, `PESSIMISTIC_WRITE`) serialise check-then-insert per wallet; `HardCase4ConcurrencyTest` shows exactly one of two concurrent holds succeeds. *Short transactions:* `PaymentService.pay` runs three phases, so the biller call (timeout `BILLER_TIMEOUT_SECONDS` = 10 s) holds no connection. *Indexes* (`idx_ledger_wallet_bucket`, `idx_payment_state_retry`, `idx_payment_customer_created`, `uk_idempotency_customer_key`) avoid scans on balance, retry, history, and idempotency lookups. *Async offload:* notifications leave the payment path via Kafka after commit. **Measured:** 6,000 actual payments in 60 s (99.87 payments/s, 12,000 HTTP reqs at 199.75 req/s), HTTP p95 = 285.27 ms, p99 = 478.55 ms (section 5.4).
 *Limits:* balances are `SUM`s over `ledger_entry` (a periodic snapshot would cap read cost); `captureHold` locks the single PLATFORM wallet, serialising captures; topics have one partition, so consumers cannot scale horizontally yet.
 
 **Availability.** *Stateless JWT* (`SessionCreationPolicy.STATELESS`, 15-minute tokens) lets any instance serve any request. *Biller fault isolation:* `BillerGatewayService` maps timeouts to `BillerResult.TIMEOUT`; the payment goes `UNKNOWN` with funds still `HELD`, and `UnknownPaymentRetryScheduler` re-queries at 1, 5, 15 minutes (`UNKNOWN_RETRY_MINUTES`); one failing biller never blocks the others. *Broker buffering:* events persist in the topic until consumed; `KafkaEventPublisher` swallows post-commit broker errors so an outage cannot undo a payment, and `NotificationService` retries failed channels at 30/120/600 s.
@@ -203,7 +202,7 @@ Each pattern has a before-snippet, a real AI prompt/answer, a critique, and fina
 
 **Payment lifecycle enforced by pattern 5:** `INITIATED -> FUNDS_HELD -> SENT_TO_BILLER -> COMPLETED | FAILED | UNKNOWN`; `UNKNOWN -> COMPLETED | FAILED`; `FAILED -> REFUNDED`; `COMPLETED`, `REFUNDED`, `REJECTED` are terminal.
 
-**Where patterns meet requirements:** Strategy -> FR-16 / NFR-02 (exact money); Observer -> FR-17 / Hard Case #5; Adapter + Factory -> FR-14, FR-15, NFR-04, Hard Cases #6, #8; State + Command -> FR-13 / Hard Cases #2, #3.
+**Where patterns meet requirements:** Strategy -> FR-16 / NFR-02 (exact money); Observer -> FR-22, FR-23 / Hard Case #5; Adapter + Factory -> FR-14, FR-15, NFR-04, Hard Cases #6, #8; State + Command -> FR-13 / Hard Cases #2, #3.
 
 **Module-to-package map (all nine packages):**
 
@@ -281,28 +280,29 @@ git diff --stat 0ee57f2 af4a3df
 
 Red-green-refactor evidence (commit order preserved in `git log`; `150` commits across all branches):
 
-| Area | Red (failing test) | Green / Refactor |
-| :--- | :--- | :--- |
-| Exceptions + config service | `2fa84dd` test | `965feac` feat (green), `ff62093` refactor |
-| Wallet ledger | `c9dcf3e` test(wallet) | `d543e8e` feat, `c167ba4` refactor |
-| Fee calculation | `ff090bd` test(fee) | `41bce92` refactor (Strategy) |
-| Payment state machine | `85aa4d5` test(payment) | `e279841` refactor (concrete State) |
-| Biller adapters / factory | `6a08638` test(integration) | `db3e441` refactor (shared HTTP base) |
-| Payment inquiry / idempotent pay | `e482dfd` test(payment) | `11949d6` refactor |
+| Area | Red (failing test) | Green (`feat`) | Refactor |
+| :--- | :--- | :--- | :--- |
+| Exceptions + config service | `2fa84dd` test | `965feac` feat | `ff62093` refactor |
+| Wallet ledger (TDD #1) | `c9dcf3e` test(wallet) | `d543e8e` feat | `c167ba4` refactor |
+| Fee calculation (TDD #2) | `ff090bd` test(fee) | `deced64` feat | `41bce92` refactor (Strategy) |
+| Payment state machine (TDD #3) | `85aa4d5` test(payment) | `e6b9510` feat | `e279841` refactor (concrete State) |
+| Biller adapters / factory | `6a08638` test(integration) | `91ae059` feat | `db3e441` refactor (shared HTTP base) |
+| Payment inquiry / idempotent pay | `e482dfd` test(payment) | `892d119` feat | `11949d6` refactor |
 
 **Prompt log** (`docs/prompt-log.md`): **13** entries = 5 Phase 1 + 8 Phase 2. **9 Rejected/Fixed** (3 in Phase 1: #2, #3, #4; 6 in Phase 2: #6, #7, #8, #9, #12, #13) and **4 Accepted** (#1, #5, #10, #11). Highest-value rejections: `doubleValue()` fee math (#6), pre-commit events carrying JPA entities (#7), a H2 test database (#9), and a `10 ms` TopUpNet callback delay that raced `SENT_TO_BILLER` (#12).
 
 ### 5.4 NFR-03 load test (`docs/performance-report.md`)
 
-k6 `constant-arrival-rate`, 50 workflows/s x 60 s (2 HTTP calls per workflow) against the full Compose stack, 120 pre-funded wallets (40 per biller), `AQUACO_MODE=benchmark`, TopUpNet `callbackDelayMs=500`.
+k6 `constant-arrival-rate`, **100 payment workflows/s x 60 s** (2 HTTP calls per payment = 200 HTTP req/s) against the full Compose stack on a warm JVM, 240 pre-funded wallets (80 per biller), AquaCo `mode=benchmark`, TopUpNet `callbackDelayMs=500`.
 
 | Metric | Target | Result |
 | :--- | :--- | :--- |
-| Requests | 6,000 (~100 req/s) | **6,000 / 6,000 (99.96 req/s)**, checks 100.00% |
+| **Actual payments (`payment_workflows`)** | **6,000 (100 payments/s)** | **6,000 / 6,000 (99.87 payments/s)**, 2,000 per biller |
+| HTTP requests (`http_reqs`) & checks | 12,000 (200 req/s), >99% | **12,000 / 12,000 (199.75 req/s)**, checks **100.00%** |
 | Error rate / dropped iterations | < 1% / 0 | **0.00%** / **0** |
-| Latency p95 / p99 | low tail | **30.01 ms** / **39.10 ms** (avg 16.78 ms, max 89.31 ms) |
-| Final payment states | all settled | 3,000 `COMPLETED` (0 failed / unknown / pending) |
-| Ledger integrity (post-run SQL) | exact | **0.00 EGP** drift, 0 negative wallets |
+| HTTP latency p95 / p99 | low tail | **285.27 ms** / **478.55 ms** (avg 88.38 ms, med 53.33 ms, max 988.60 ms) |
+| Final payment states | all settled | **6,000 `COMPLETED`** (0 failed / unknown / pending) |
+| Ledger integrity (post-run SQL) | exact | **0.00 EGP** drift (286,500.00 EGP charged, 12,000.00 EGP fee income, 0 negative wallets) |
 
 <div class="pagebreak"></div>
 

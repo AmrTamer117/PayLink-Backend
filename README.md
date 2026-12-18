@@ -91,7 +91,7 @@ PayLink is a **layered modular monolith** (9 packages under `com.paylink.*`: `au
 | Database | **20 tables** (Flyway `V1`-`V4`), **0 floating-point columns**, immutability triggers `LEDGER_IMMUTABLE` (`ledger_entry`) and `AUDIT_LOG_IMMUTABLE` (`audit_log`) |
 | Automated tests | **424 passing** (0 failures, 0 errors, 0 skipped), all **8/8 Hard Cases** verified |
 | Coverage (JaCoCo) | **95.54%** domain packages (2,526 / 2,644 lines), **94.82%** overall (3,001 / 3,165 lines); gate >= 70% |
-| NFR-03 load test | 6,000 / 6,000 requests (99.96 req/s), 0.00% errors, 0 dropped, p95 = 30.01 ms, p99 = 39.10 ms, 0.00 EGP ledger drift |
+| NFR-03 load test | 6,000 / 6,000 actual payments (99.87 payments/s, 12,000 HTTP reqs at 199.75 req/s), 0.00% errors, 0 dropped, HTTP p95 = 285.27 ms, p99 = 478.55 ms, 0.00 EGP ledger drift |
 
 ### Six design patterns
 
@@ -123,7 +123,7 @@ Prerequisites for the Maven build: JDK 21 and a reachable PostgreSQL 16 (CI uses
 
 **Hard Cases #1-#8:** 100x concurrent idempotency, ElectroCo 12 s timeout (`UNKNOWN`), AquaCo SOAP refusal (`FAILED -> REFUNDED`), 100x concurrent wallet holds, SMS outage isolation over Kafka, 100x duplicate TopUpNet HMAC callbacks, settlement-mismatch reconciliation, and plug-and-play `GasCoAdapter` extension.
 
-**NFR-03 load test** (k6, 50 workflows/s x 60 s): reproduce with the commands in [`docs/performance-report.md`](docs/performance-report.md).
+**NFR-03 load test** (k6, 100 payments/s x 60 s = 6,000 payments / 12,000 HTTP requests): reproduce with the commands in [`docs/performance-report.md`](docs/performance-report.md).
 
 ---
 

@@ -156,7 +156,7 @@ return strategy.calculate(rule, billAmount);
 ## Pattern #2: Observer / Event-Driven Pattern — Notifications (`com.paylink.notification` & `com.paylink.common.event`)
 
 ### 1. Problem Statement
-Whenever a bill payment reaches a customer-visible state (`COMPLETED`, `FAILED`, or `UNKNOWN`), PayLink must deliver bilingual (`EN`/`AR`) receipts across both **SMS** and **Push** channels containing biller name, payment reference, `billAmount`, `serviceFee`, `totalAmount`, and failure/refund details (FR-17).
+Whenever a bill payment reaches a customer-visible state (`COMPLETED`, `FAILED`, or `UNKNOWN`), PayLink must deliver bilingual (`EN`/`AR`) receipts across both **SMS** and **Push** channels containing biller name, payment reference, `billAmount`, `serviceFee`, `totalAmount`, and failure/refund details (FR-22, FR-23).
 
 If `PaymentService` directly injects and calls `SmsSender` and `PushSender` inside its `@Transactional` payment completion flow:
 1. **Hard Case #5 / NFR-05 Violation:** An SMS gateway outage throws an exception inside the payment transaction, rolling back an already-succeeded biller payment or returning HTTP `500` to the customer.

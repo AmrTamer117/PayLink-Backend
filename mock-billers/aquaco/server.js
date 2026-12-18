@@ -24,6 +24,11 @@
  *                                       <ExternalTxnId>PAY-AQ-001</ExternalTxnId>
  *                                     -> <WaterPaymentStatusResponse>
  *   GET  /settlement/{date}    - Daily XML settlement report (YYYY-MM-DD, Africa/Cairo cutoff)
+ *   GET  /admin/config         - Read current runtime fault-injection config (never delayed)
+ *   POST /admin/config         - Runtime control (never delayed):
+ *                                  { "refusePayments": true|false,
+ *                                    "refusalErrorCode": "AQ_ERR_OVERPAYMENT_REJECTED",
+ *                                    "mode": "normal"|"benchmark" }
  *   GET  /health               - Liveness check: 200 {"status":"UP"} (never delayed)
  *
  * AquaCo XML Fault Codes (<soap:Fault><detail><aq:AquaCoFault><aq:ErrorCode>):
@@ -102,6 +107,13 @@ const DEFAULT_MOCK_BILLS = [
     dueAmount: '520.25',
     billingCycle: '2026-12',
   },
+  {
+    subscriberRef: 'WTR-999999',
+    accountHolder: 'Refusal Demo Subscriber (Mock)',
+    dueAmount: '200.00',
+    billingCycle: '2026-12',
+    alwaysRefuse: true,
+  },
 ];
 
 function parseNonNegativeInt(raw, fallback) {
@@ -155,6 +167,7 @@ function loadSeedBills() {
       dueAmountPiasters,
       currencyCode: CURRENCY,
       billingCycle: String(item.billingCycle || '2026-12'),
+      alwaysRefuse: Boolean(item.alwaysRefuse),
     });
   }
   return map;
@@ -402,8 +415,14 @@ function readRawBody(req) {
   });
 }
 
+const runtimeConfig = {
+  refusePayments: false,
+  refusalErrorCode: 'AQ_ERR_OVERPAYMENT_REJECTED',
+  mode: AQUACO_MODE,
+};
+
 function computeDelayMs() {
-  if (AQUACO_MODE === 'benchmark' || DELAY_MAX_MS === 0) {
+  if (runtimeConfig.mode === 'benchmark' || DELAY_MAX_MS === 0) {
     return 0;
   }
   const span = DELAY_MAX_MS - DELAY_MIN_MS + 1;
@@ -488,6 +507,17 @@ function handlePayment(res, opNode) {
       404,
       buildSoapFault('AQ_ERR_SUBSCRIBER_NOT_FOUND', `Unknown AquaCo subscriber: ${subscriberRef}`)
     );
+    return;
+  }
+
+  // Hard Case #3 / Demo Video #3: Refuse when runtime fault-injection toggle is enabled
+  // or when paying the dedicated refusal demo subscriber (WTR-999999).
+  if (runtimeConfig.refusePayments || bill.alwaysRefuse) {
+    const errorCode = runtimeConfig.refusalErrorCode || 'AQ_ERR_OVERPAYMENT_REJECTED';
+    const message = bill.alwaysRefuse
+      ? `Payment refused by AquaCo billing engine for subscriber ${subscriberRef}`
+      : `Simulated AquaCo payment refusal enabled for subscriber ${subscriberRef}`;
+    sendXml(res, 422, buildSoapFault(errorCode, message));
     return;
   }
 
@@ -649,15 +679,70 @@ function handleSettlement(res, dateStr) {
   res.end(xmlReport);
 }
 
+async function handleAdminConfig(req, res) {
+  if (req.method === 'GET') {
+    sendJson(res, 200, { ...runtimeConfig });
+    return;
+  }
+
+  let rawBody;
+  try {
+    rawBody = await readRawBody(req);
+  } catch (err) {
+    sendJson(res, err.statusCode || 400, { error: 'INVALID_REQUEST', message: err.message });
+    return;
+  }
+
+  let body;
+  try {
+    body = rawBody.trim() ? JSON.parse(rawBody) : {};
+  } catch {
+    sendJson(res, 400, { error: 'INVALID_REQUEST', message: 'Request body must be valid JSON' });
+    return;
+  }
+
+  if (body.refusePayments !== undefined && typeof body.refusePayments !== 'boolean') {
+    sendJson(res, 400, { error: 'INVALID_REQUEST', message: 'refusePayments must be a boolean' });
+    return;
+  }
+  if (body.refusalErrorCode !== undefined) {
+    if (typeof body.refusalErrorCode !== 'string' || !body.refusalErrorCode.trim()) {
+      sendJson(res, 400, { error: 'INVALID_REQUEST', message: 'refusalErrorCode must be a non-empty string' });
+      return;
+    }
+  }
+  if (body.mode !== undefined) {
+    const normalizedMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : '';
+    if (normalizedMode !== 'normal' && normalizedMode !== 'benchmark') {
+      sendJson(res, 400, { error: 'INVALID_REQUEST', message: 'mode must be "normal" or "benchmark"' });
+      return;
+    }
+    runtimeConfig.mode = normalizedMode;
+  }
+  if (body.refusePayments !== undefined) {
+    runtimeConfig.refusePayments = body.refusePayments;
+  }
+  if (body.refusalErrorCode !== undefined) {
+    runtimeConfig.refusalErrorCode = body.refusalErrorCode.trim();
+  }
+
+  sendJson(res, 200, { ...runtimeConfig });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
     const method = req.method;
 
-    // Health check is never delayed.
+    // Health check and admin config are never delayed.
     if (method === 'GET' && pathname === '/health') {
       sendJson(res, 200, { status: 'UP' });
+      return;
+    }
+
+    if ((method === 'GET' || method === 'POST') && pathname === '/admin/config') {
+      await handleAdminConfig(req, res);
       return;
     }
 
